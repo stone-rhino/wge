@@ -20,6 +20,8 @@
  */
 #pragma once
 
+#include <cstring>
+
 #include "hex_decode.h"
 #include "src/transformation/stream_util.h"
 
@@ -85,8 +87,8 @@ static void emitNumericEntity(char** r, const std::string& entity_value) {
       break;
     case 6:
       full_width = entity_value[0] == '0' && entity_value[1] == '0' &&
-                   (entity_value[1] == 'f' || entity_value[1] == 'F') &&
-                   (entity_value[2] == 'f' || entity_value[2] == 'F');
+                   (entity_value[2] == 'f' || entity_value[2] == 'F') &&
+                   (entity_value[3] == 'f' || entity_value[3] == 'F');
       break;
     default:
       assert(false);
@@ -95,7 +97,7 @@ static void emitNumericEntity(char** r, const std::string& entity_value) {
   }
 
   hexDecode(data, decoded);
-  if (full_width) {
+  if (full_width && !decoded.empty()) {
     decoded.front() += 0x20;
   }
   memcpy(*r, decoded.data(), decoded.size());
@@ -104,6 +106,9 @@ static void emitNumericEntity(char** r, const std::string& entity_value) {
 
 static bool cssDecode(std::string_view input, std::string& result) {
   result.clear();
+  if (input.empty() || ::memchr(input.data(), '\\', input.size()) == nullptr) {
+    return false;
+  }
   char* r = nullptr;
 
   const char* p = input.data();
@@ -171,8 +176,8 @@ static void emitNumericEntity(std::string& result, const std::string& entity_val
       break;
     case 6:
       full_width = entity_value[0] == '0' && entity_value[1] == '0' &&
-                   (entity_value[1] == 'f' || entity_value[1] == 'F') &&
-                   (entity_value[2] == 'f' || entity_value[2] == 'F');
+                   (entity_value[2] == 'f' || entity_value[2] == 'F') &&
+                   (entity_value[3] == 'f' || entity_value[3] == 'F');
       break;
     default:
       assert(false);
@@ -181,7 +186,7 @@ static void emitNumericEntity(std::string& result, const std::string& entity_val
   }
 
   hexDecode(data, decoded);
-  if (full_width) {
+  if (full_width && !decoded.empty()) {
     decoded.front() += 0x20;
   }
   result.append(decoded);

@@ -46,16 +46,7 @@ bool Trim::evaluate(std::string_view data, std::string& result) const {
 }
 
 std::unique_ptr<StreamState, std::function<void(StreamState*)>> Trim::newStream() const {
-  auto state = std::unique_ptr<StreamState, std::function<void(StreamState*)>>(
-      new StreamState(), [](StreamState* state) {
-        TrimStreamExtraState* extra_state =
-            reinterpret_cast<TrimStreamExtraState*>(state->extra_state_buffer_.data());
-        extra_state->left_state_->~StreamState();
-        extra_state->right_state_->~StreamState();
-        delete state;
-      });
-
-  state->extra_state_buffer_.resize(sizeof(TrimStreamExtraState));
+  auto state = newStreamWithExtraState<TrimStreamExtraState>();
   TrimStreamExtraState* extra_state =
       reinterpret_cast<TrimStreamExtraState*>(state->extra_state_buffer_.data());
   extra_state->left_state_ = trimLeftNewStream();

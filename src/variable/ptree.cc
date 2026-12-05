@@ -31,23 +31,21 @@ void PTree::initPaths(const std::string& sub_name, std::vector<Path>& paths) {
   for (size_t i = 0; i < tokens.size(); ++i) {
     auto& token = tokens[i];
     Path path;
-    if (token.ends_with("]")) {
-      if (token[token.size() - 2] == '&') {
-        path.name_ = std::string(token.substr(0, token.size() - 3));
-        path.flag_ = Path::Flag::And;
-      } else {
-        path.name_ = std::string(token.substr(0, token.size() - 2));
-        path.flag_ = Path::Flag::Or;
-      }
+    if (token.ends_with("[&]")) {
+      path.name_ = std::string(token.substr(0, token.size() - 3));
+      path.flag_ = Path::Flag::And;
       path.type_ = Path::Type::Array;
-    } else if (token.ends_with("}")) {
-      if (token[token.size() - 2] == '&') {
-        path.name_ = std::string(token.substr(0, token.size() - 3));
-        path.flag_ = Path::Flag::And;
-      } else {
-        path.name_ = std::string(token.substr(0, token.size() - 2));
-        path.flag_ = Path::Flag::Or;
-      }
+    } else if (token.ends_with("[]")) {
+      path.name_ = std::string(token.substr(0, token.size() - 2));
+      path.flag_ = Path::Flag::Or;
+      path.type_ = Path::Type::Array;
+    } else if (token.ends_with("{&}")) {
+      path.name_ = std::string(token.substr(0, token.size() - 3));
+      path.flag_ = Path::Flag::And;
+      path.type_ = Path::Type::Map;
+    } else if (token.ends_with("{}")) {
+      path.name_ = std::string(token.substr(0, token.size() - 2));
+      path.flag_ = Path::Flag::Or;
       path.type_ = Path::Type::Map;
     } else {
       path.name_ = std::string(token);

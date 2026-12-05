@@ -45,6 +45,9 @@ void SetEnv::evaluate(Transaction& t) const {
   if (macro_) {
     Common::EvaluateResults result;
     macro_->evaluate(t, result);
+    if (result.empty()) {
+      return;
+    }
     if (IS_INT_VARIANT(result.front().variant_)) {
       ::setenv(key_.c_str(), std::to_string(std::get<int64_t>(result.front().variant_)).c_str(), 1);
     } else if (IS_STRING_VIEW_VARIANT(result.front().variant_)) {

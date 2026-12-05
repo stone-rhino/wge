@@ -41,8 +41,9 @@ public:
 
 private:
   enum class LiteralType {
+    Any,       // ^.*$ (matches any string, full span)
     Empty,     // ^$
-    NotEmpty,  // ^.+$ or ^.*$
+    NotEmpty,  // ^.+$
     Exact,     // ^pattern$
     Prefix,    // ^pattern
     Suffix,    // pattern$

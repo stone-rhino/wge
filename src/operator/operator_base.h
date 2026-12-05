@@ -107,13 +107,10 @@ public:
   virtual const char* name() const = 0;
 
 protected:
-  template <class LeftOperandT, class RightOperandT>
+  template <class LeftOperandT, class RightOperandT, class ComparisonFn>
   void performComparison(Transaction& t, const Common::Variant& left_operand,
                          const RightOperandT& right_operand, Results& results,
-                         void (*comparison)(Transaction& t, LeftOperandT left_operand,
-                                            RightOperandT right_operand, Results& results,
-                                            void* user_data),
-                         void* user_data = nullptr) const {
+                         ComparisonFn&& comparison, void* user_data = nullptr) const {
     if (!macro_)
       [[likely]] {
         if (std::holds_alternative<LeftOperandT>(left_operand))

@@ -20,6 +20,7 @@
  */
 #pragma once
 
+#include <mutex>
 #include <string_view>
 #include <unordered_set>
 #include <variant>
@@ -88,15 +89,25 @@ public:
    * @param variable_sub_name the sub name of the variable.
    */
   void addExceptVariable(std::string_view variable_sub_name) {
-    if (variable_sub_name.front() == '/' && variable_sub_name.back() == '/') {
+    if (variable_sub_name.empty()) {
+      return;
+    }
+    has_static_excepts_ = true;
+    if (variable_sub_name.size() >= 3 && variable_sub_name.front() == '/' &&
+        variable_sub_name.back() == '/') {
       regex_except_scanners_.emplace_back(createScanner(
           std::string_view(variable_sub_name.data() + 1, variable_sub_name.size() - 2), false));
-    } else if (variable_sub_name.front() == '@' && variable_sub_name.back() == '@') {
+    } else if (variable_sub_name.size() >= 3 && variable_sub_name.front() == '@' &&
+               variable_sub_name.back() == '@') {
       regex_except_scanners_.emplace_back(createScanner(
           std::string_view(variable_sub_name.data() + 1, variable_sub_name.size() - 2), true));
     } else {
       except_variables_.insert(variable_sub_name);
     }
+  }
+
+  inline bool hasAnyExcept(const Transaction& t) const {
+    return has_static_excepts_ || t.currentRuleHasRemovedTargets();
   }
 
   /**
@@ -108,6 +119,9 @@ public:
    */
   bool hasExceptVariable(Transaction& t, std::string_view variable_main_name,
                          std::string_view variable_sub_name) const {
+    if (!hasAnyExcept(t))
+      [[likely]] { return false; }
+
     if (!except_variables_.empty())
       [[unlikely]] {
         if (except_variables_.find(variable_sub_name) != except_variables_.end())
@@ -118,56 +132,31 @@ public:
           }
       }
 
-    bool match = false;
     if (!regex_except_scanners_.empty())
       [[unlikely]] {
-        for (auto& except_scanner : regex_except_scanners_) {
-          std::visit(
-              [&](auto&& scanner) {
-                using T = std::decay_t<decltype(scanner)>;
-                if constexpr (std::is_same_v<T, std::monostate>) {
-                  // No scanner, do nothing
-                } else if constexpr (std::is_same_v<T,
-                                                    std::unique_ptr<Common::Hyperscan::Scanner>>) {
-                  scanner->blockScan(
-                      variable_sub_name, Common::Hyperscan::Scanner::ScanMode::Normal,
-                      [](uint64_t id, unsigned long long from, unsigned long long to,
-                         unsigned int flags, void* user_data) {
-                        bool* match = reinterpret_cast<bool*>(user_data);
-                        *match = true;
-                        return 1;
-                      },
-                      &match);
-                  if (match) {
-                    WGE_LOG_TRACE("variable {}:{} is in the except list by pmf", variable_main_name,
-                                  variable_sub_name);
-                  }
-                } else {
-                  match = scanner->match(variable_sub_name);
-                  if (match) {
-                    WGE_LOG_TRACE("variable {}:{} is in the except list by regex",
-                                  variable_main_name, variable_sub_name);
-                  }
-                }
-              },
-              except_scanner);
-          if (match) {
+        for (const auto& except_scanner : regex_except_scanners_) {
+          if (matchScanner(except_scanner, variable_sub_name)) {
+            WGE_LOG_TRACE("variable {}:{} is in the except list by regex/pmf", variable_main_name,
+                          variable_sub_name);
             return true;
           }
         }
       }
 
     // Check if the variable is removed by the ctl action
-    const Rule* rule = t.getCurrentEvaluateRule();
-    // Only top-level rules can remove variables by ctl action
-    if (rule && rule->chainIndex() == -1) {
-      Variable::FullName full_name{variable_main_name, variable_sub_name};
-      if (t.isRuleTargetRemoved(rule, full_name)) {
-        WGE_LOG_TRACE("variable {}:{} is removed by ctl action", variable_main_name,
-                      variable_sub_name);
-        return true;
+    if (t.currentRuleHasRemovedTargets())
+      [[unlikely]] {
+        const Rule* rule = t.getCurrentEvaluateRule();
+        // Only top-level rules can remove variables by ctl action
+        if (rule && rule->chainIndex() == -1) {
+          Variable::FullName full_name{variable_main_name, variable_sub_name};
+          if (t.isRuleTargetRemoved(rule, full_name)) {
+            WGE_LOG_TRACE("variable {}:{} is removed by ctl action", variable_main_name,
+                          variable_sub_name);
+            return true;
+          }
+        }
       }
-    }
 
     return false;
   }
@@ -175,29 +164,7 @@ public:
   SubNameType subNameType() const { return sub_name_type_; }
 
   bool match(std::string_view subject) const {
-    bool match = false;
-    std::visit(
-        [&](auto&& scanner) {
-          using T = std::decay_t<decltype(scanner)>;
-          if constexpr (std::is_same_v<T, std::monostate>) {
-            // No scanner, do nothing
-          } else if constexpr (std::is_same_v<T, std::unique_ptr<Common::Hyperscan::Scanner>>) {
-            scanner->blockScan(
-                subject, Common::Hyperscan::Scanner::ScanMode::Normal,
-                [](uint64_t id, unsigned long long from, unsigned long long to, unsigned int flags,
-                   void* user_data) {
-                  bool* match = reinterpret_cast<bool*>(user_data);
-                  *match = true;
-                  return 1;
-                },
-                &match);
-          } else {
-            match = scanner->match(subject);
-          }
-        },
-        regex_accept_scanner_);
-
-    return match;
+    return matchScanner(regex_accept_scanner_, subject);
   }
 
   void evaluateMacro(Transaction& t, Common::EvaluateResults& result) const {
@@ -213,6 +180,33 @@ private:
       std::unique_ptr<Common::LiteralMatch::Scanner>, std::unique_ptr<Common::Hyperscan::Scanner>>;
 
 private:
+  static inline bool matchScanner(const Scanner& scanner, std::string_view subject) {
+    switch (scanner.index()) {
+    case 0:
+      return false;
+    case 1:
+      return std::get<1>(scanner)->match(subject);
+    case 2:
+      return std::get<2>(scanner)->match(subject);
+    case 3:
+      return std::get<3>(scanner)->match(subject);
+    case 4: {
+      bool matched = false;
+      std::get<4>(scanner)->blockScan(
+          subject, Common::Hyperscan::Scanner::ScanMode::Normal,
+          [](uint64_t id, unsigned long long from, unsigned long long to, unsigned int flags,
+             void* user_data) {
+            *reinterpret_cast<bool*>(user_data) = true;
+            return 1;
+          },
+          &matched);
+      return matched;
+    }
+    default:
+      return false;
+    }
+  }
+
   Scanner createScanner(std::string_view pattern, bool hyperscan) const {
     Scanner scanner;
     if (hyperscan) {
@@ -221,23 +215,30 @@ private:
       std::string file_path = Common::File::makeFilePath(curr_rule_file_path_, temp_file_path);
 
       // Load the hyperscan database and create a scanner.
-      // We cache the hyperscan database to avoid loading(complie) the same database multiple
+      // We cache the hyperscan database to avoid loading(compile) the same database multiple
       // times.
-      auto iter = database_cache_.find(file_path);
-      if (iter == database_cache_.end()) {
+      std::shared_ptr<Common::Hyperscan::HsDataBase> hs_db;
+      {
+        std::lock_guard<std::mutex> lock(database_cache_mutex_);
+        auto iter = database_cache_.find(file_path);
+        if (iter != database_cache_.end()) {
+          hs_db = iter->second;
+        }
+      }
+      if (!hs_db) {
         std::ifstream ifs(file_path);
         if (!ifs.is_open()) {
           WGE_LOG_ERROR("Failed to open hyperscan database file: {}", file_path);
           return scanner;
         }
 
-        auto hs_db =
+        auto compiled =
             std::make_shared<Common::Hyperscan::HsDataBase>(ifs, false, true, false, false, false);
-        scanner = std::make_unique<Common::Hyperscan::Scanner>(hs_db);
-        database_cache_.emplace(file_path, hs_db);
-      } else {
-        scanner = std::make_unique<Common::Hyperscan::Scanner>(iter->second);
+        std::lock_guard<std::mutex> lock(database_cache_mutex_);
+        auto [iter, inserted] = database_cache_.emplace(file_path, std::move(compiled));
+        hs_db = iter->second;
       }
+      scanner = std::make_unique<Common::Hyperscan::Scanner>(hs_db);
       return scanner;
     }
 
@@ -256,12 +257,14 @@ private:
 
 private:
   SubNameType sub_name_type_{SubNameType::Literal};
+  bool has_static_excepts_{false};
   Scanner regex_accept_scanner_;
   std::vector<Scanner> regex_except_scanners_;
   std::string_view curr_rule_file_path_;
   std::unique_ptr<Macro::VariableMacro> sub_name_macro_;
 
   // Cache the hyperscan database
+  static std::mutex database_cache_mutex_;
   static std::unordered_map<std::string, std::shared_ptr<Common::Hyperscan::HsDataBase>>
       database_cache_;
 };

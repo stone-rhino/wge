@@ -39,8 +39,9 @@ public:
     result.resize(data.length() * 2);
     char* pr = result.data();
     for (size_t i = 0; i < data.length(); ++i) {
-      pr[i * 2] = hex_table_[*(data.data() + i) >> 4];
-      pr[i * 2 + 1] = hex_table_[*(data.data() + i) & 0x0f];
+      const unsigned char c = static_cast<unsigned char>(data[i]);
+      pr[i * 2] = hex_table_[c >> 4];
+      pr[i * 2 + 1] = hex_table_[c & 0x0f];
     }
 
     return true;

@@ -27,16 +27,20 @@ namespace Variable {
 class RequestHeadersBase : public CollectionBase {
 public:
   RequestHeadersBase(std::string&& sub_name, bool is_not, bool is_counter,
-                     std::string_view curr_rule_file_path)
-      : CollectionBase(std::move(sub_name), is_not, is_counter, curr_rule_file_path) {}
+                     std::string_view curr_rule_file_path, bool is_names = false)
+      : CollectionBase(std::move(sub_name), is_not, is_counter, curr_rule_file_path),
+        is_names_(is_names) {}
 
   RequestHeadersBase(std::unique_ptr<Macro::VariableMacro>&& sub_name_macro, bool is_not,
-                     bool is_counter, std::string_view curr_rule_file_path)
-      : CollectionBase(std::move(sub_name_macro), is_not, is_counter, curr_rule_file_path) {}
+                     bool is_counter, std::string_view curr_rule_file_path, bool is_names = false)
+      : CollectionBase(std::move(sub_name_macro), is_not, is_counter, curr_rule_file_path),
+        is_names_(is_names) {}
 
 protected:
-  virtual void addResultItem(Common::EvaluateResults& result, std::string_view key,
-                             std::string_view value) const = 0;
+  inline void addResultItem(Common::EvaluateResults& result, std::string_view key,
+                            std::string_view value) const {
+    result.emplace_back(is_names_ ? key : value, key);
+  }
 
 protected:
   void evaluateCollectionCounter(Transaction& t, Common::EvaluateResults& result) const override {
@@ -53,16 +57,14 @@ protected:
     case SubNameType::Regex:
     case SubNameType::RegexFile: {
       auto main_name = mainName();
-      t.httpExtractor().request_header_traversal_(
-          [&](std::string_view key, std::string_view value) {
-            if (!hasExceptVariable(t, main_name, key))
-              [[likely]] {
-                if (match(key)) {
-                  ++count;
-                }
-              }
-            return true;
-          });
+      for (const auto& [key, value] : t.getRequestHeadersList()) {
+        if (!hasExceptVariable(t, main_name, key))
+          [[likely]] {
+            if (match(key)) {
+              ++count;
+            }
+          }
+      }
     } break;
     case SubNameType::Macro: {
       Common::EvaluateResults macro_result;
@@ -88,12 +90,23 @@ protected:
   }
 
   void evaluateCollection(Transaction& t, Common::EvaluateResults& result) const override {
+    const auto& headers = t.getRequestHeadersList();
+    if (headers.empty()) {
+      return;
+    }
+    result.reserve(result.size() + headers.size());
+    if (!hasAnyExcept(t))
+      [[likely]] {
+        for (const auto& [key, value] : headers) {
+          addResultItem(result, key, value);
+        }
+        return;
+      }
     auto main_name = mainName();
-    t.httpExtractor().request_header_traversal_([&](std::string_view key, std::string_view value) {
+    for (const auto& [key, value] : headers) {
       if (!hasExceptVariable(t, main_name, key))
         [[likely]] { addResultItem(result, key, value); }
-      return true;
-    });
+    }
   }
 
   void evaluateSpecify(Transaction& t, Common::EvaluateResults& result) const override {
@@ -108,16 +121,14 @@ protected:
     case SubNameType::Regex:
     case SubNameType::RegexFile: {
       auto main_name = mainName();
-      t.httpExtractor().request_header_traversal_(
-          [&](std::string_view key, std::string_view value) {
-            if (!hasExceptVariable(t, main_name, key))
-              [[likely]] {
-                if (match(key)) {
-                  addResultItem(result, key, value);
-                }
-              }
-            return true;
-          });
+      for (const auto& [key, value] : t.getRequestHeadersList()) {
+        if (!hasExceptVariable(t, main_name, key))
+          [[likely]] {
+            if (match(key)) {
+              addResultItem(result, key, value);
+            }
+          }
+      }
     } break;
     case SubNameType::Macro: {
       Common::EvaluateResults macro_result;
@@ -129,7 +140,7 @@ protected:
           std::vector<std::string_view> values =
               t.httpExtractor().request_header_find_(std::string(sub_name.data(), sub_name.size()));
           for (auto& value : values) {
-            addResultItem(result, sub_name_, value);
+            addResultItem(result, sub_name, value);
           }
         }
       }
@@ -139,6 +150,8 @@ protected:
       break;
     }
   }
+private:
+  bool is_names_{false};
 };
 
 class RequestHeaders final : public RequestHeadersBase {
@@ -147,17 +160,12 @@ class RequestHeaders final : public RequestHeadersBase {
 public:
   RequestHeaders(std::string&& sub_name, bool is_not, bool is_counter,
                  std::string_view curr_rule_file_path)
-      : RequestHeadersBase(std::move(sub_name), is_not, is_counter, curr_rule_file_path) {}
+      : RequestHeadersBase(std::move(sub_name), is_not, is_counter, curr_rule_file_path, false) {}
 
   RequestHeaders(std::unique_ptr<Macro::VariableMacro>&& sub_name_macro, bool is_not,
                  bool is_counter, std::string_view curr_rule_file_path)
-      : RequestHeadersBase(std::move(sub_name_macro), is_not, is_counter, curr_rule_file_path) {}
-
-protected:
-  void addResultItem(Common::EvaluateResults& result, std::string_view key,
-                     std::string_view value) const override {
-    result.emplace_back(value, key);
-  }
+      : RequestHeadersBase(std::move(sub_name_macro), is_not, is_counter, curr_rule_file_path,
+                           false) {}
 };
 } // namespace Variable
 } // namespace Wge

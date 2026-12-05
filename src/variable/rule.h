@@ -46,7 +46,9 @@ public:
 
 protected:
   void evaluateCollectionCounter(Transaction& t, Common::EvaluateResults& result) const override {
-    evaluate_func_(t, result, is_counter_);
+    if (evaluate_func_) {
+      evaluate_func_(t, result, is_counter_);
+    }
   }
 
   void evaluateSpecifyCounter(Transaction& t, Common::EvaluateResults& result) const override {
@@ -54,7 +56,9 @@ protected:
   }
 
   void evaluateCollection(Transaction& t, Common::EvaluateResults& result) const override {
-    evaluate_func_(t, result, is_counter_);
+    if (evaluate_func_) {
+      evaluate_func_(t, result, is_counter_);
+    }
   }
 
   void evaluateSpecify(Transaction& t, Common::EvaluateResults& result) const override {

@@ -1,5 +1,5 @@
 /**
- * Copyright (c) 2024-2025 Stone Rhino and contributors.
+ * Copyright (c) 2024-2026 Stone Rhino and contributors.
  *
  * MIT License (http://opensource.org/licenses/MIT)
  *
@@ -19,6 +19,10 @@
  * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
  */
 #pragma once
+
+#include <algorithm>
+#include <format>
+#include <string>
 
 #include <boost/property_tree/ptree.hpp>
 
@@ -47,6 +51,18 @@ public:
 
 public:
   PropertyTree* parent() const { return static_cast<PropertyTree*>(this->data().parent_); }
+
+  /**
+   * Rebind parent pointers recursively after moving a PropertyTree root so no child node retains a
+   * dangling pointer to a moved-from root address.
+   */
+  void rebindParentPointers(PropertyTree* parent = nullptr) noexcept {
+    this->data().parent_ = parent;
+    for (auto& [_, child] : *this) {
+      static_cast<PropertyTree*>(&child)->rebindParentPointers(this);
+    }
+  }
+
   std::string dump() const {
     std::string output;
     dumpInner(this, output, "", 0);

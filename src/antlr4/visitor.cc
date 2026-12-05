@@ -20,6 +20,7 @@
  */
 #include "visitor.h"
 
+#include <cctype>
 #include <format>
 #include <unordered_map>
 
@@ -37,16 +38,21 @@ namespace Wge::Antlr4 {
 
 std::any Visitor::visitInclude(Antlr4Gen::SecLangParser::IncludeContext* ctx) {
   std::string_view curr_load_file = parser_->currLoadFile();
+  std::string include_path = ctx->STRING()->getText();
   std::string file_path;
-  if (!curr_load_file.empty() && !curr_load_file.starts_with('/')) {
+  if (!curr_load_file.empty() && !include_path.starts_with('/')) {
     auto pos = curr_load_file.find_last_of('/');
     if (pos != std::string_view::npos) {
       file_path = curr_load_file.substr(0, pos + 1);
     }
   }
-  file_path += ctx->STRING()->getText();
+  file_path += include_path;
 
-  return parser_->loadFromFile(file_path);
+  auto result = parser_->loadFromFile(file_path);
+  if (!result.has_value()) {
+    RETURN_ERROR(result.error());
+  }
+  return EMPTY_STRING;
 }
 
 std::any Visitor::visitSec_reqeust_body_access(
@@ -317,8 +323,15 @@ std::any Visitor::visitSec_rule(Antlr4Gen::SecLangParser::Sec_ruleContext* ctx) 
     }
 
     // Parse the fragment rule text
+    constexpr size_t kMaxFragmentDepth = 32;
+    if (fragment_depth_ >= kMaxFragmentDepth) {
+      RETURN_ERROR(
+          std::format("Fragment rule '{}' exceeded maximum nesting depth.", fragment_rule_name));
+    }
     const std::string& fragment_rule_text = iter->second;
+    ++fragment_depth_;
     std::expected<bool, std::string> result = parser_->load(fragment_rule_text);
+    --fragment_depth_;
     if (!result.has_value()) {
       RETURN_ERROR(std::format("Failed to parse fragment rule '{}': {}", fragment_rule_name,
                                result.error()));
@@ -344,8 +357,13 @@ Visitor::visitSec_rule_remove_by_id(Antlr4Gen::SecLangParser::Sec_rule_remove_by
     if (pos != std::string::npos) {
       uint64_t first = ::atoll(id_range_str.substr(0, pos).c_str());
       uint64_t last = ::atoll(id_range_str.substr(pos + 1).c_str());
-      for (auto id = first; id <= last; ++id) {
-        parser_->secRuleRemoveById(id);
+      if (first <= last) {
+        for (uint64_t id = first;; ++id) {
+          parser_->secRuleRemoveById(id);
+          if (id == last) {
+            break;
+          }
+        }
       }
     }
   }
@@ -994,7 +1012,7 @@ Visitor::visitVariable_alias_or_ref(Antlr4Gen::SecLangParser::Variable_alias_or_
       for (size_t i = 0; i < parent_count; ++i) {
         size_t pos = new_path.rfind('.');
         if (pos != std::string::npos) {
-          bool lookahead_is_slash = pos + 1 != std::string::npos && new_path[pos + 1] == '/';
+          bool lookahead_is_slash = pos + 1 < new_path.size() && new_path[pos + 1] == '/';
           if (!lookahead_is_slash) {
             // E.g., "a.b.c" -> "a.b"
             new_path = new_path.substr(0, pos);
@@ -1036,6 +1054,10 @@ Visitor::visitVariable_alias_or_ref(Antlr4Gen::SecLangParser::Variable_alias_or_
       sub_name += ctx->variable_ptree_expression()->getText();
     }
   } else {
+    if (iter->second.size() < 14) {
+      RETURN_ERROR("Alias or reference '" + alias_or_ref_name +
+                   "' is not a valid variable alias/reference for matched optree or vptree.");
+    }
     // Extract sub_name from alias value (remove "matched_optree" and "matched_vptree" prefix)
     sub_name = iter->second.substr(14);
 
@@ -1291,6 +1313,11 @@ std::any Visitor::visitOp_xor(Antlr4Gen::SecLangParser::Op_xorContext* ctx) {
   return appendOperator<Operator::Xor>(ctx);
 }
 
+std::any Visitor::visitOp_semantic_score(
+    Antlr4Gen::SecLangParser::Op_semantic_scoreContext* ctx) {
+  return appendOperator<Operator::SemanticScore>(ctx);
+}
+
 std::any
 Visitor::visitAction_meta_data_id(Antlr4Gen::SecLangParser::Action_meta_data_idContext* ctx) {
   // The SecRuleUpdateAction cannot be used to change the id of a rule
@@ -1303,7 +1330,8 @@ Visitor::visitAction_meta_data_id(Antlr4Gen::SecLangParser::Action_meta_data_idC
     id = ::atoll(ctx->INT()->getText().c_str());
   } else {
     std::string id_str = ctx->STRING()->getText();
-    if (std::all_of(id_str.begin(), id_str.end(), ::isdigit)) {
+    if (!id_str.empty() && std::all_of(id_str.begin(), id_str.end(),
+                                       [](unsigned char c) { return std::isdigit(c); })) {
       id = ::atoll(id_str.c_str());
     } else {
       should_visit_next_child_ = false;
@@ -1339,7 +1367,8 @@ std::any
 Visitor::visitAction_meta_data_msg(Antlr4Gen::SecLangParser::Action_meta_data_msgContext* ctx) {
   // Clear the old msg
   if (current_rule_->visitActionMode() == CurrentRule::VisitActionMode::SecRuleUpdateAction) {
-    parser_->clearRuleMsgIndex({current_rule_->get()->phase(), current_rule_->get()->index()});
+    parser_->clearRuleMsgIndex({current_rule_->get()->phase(), current_rule_->get()->index()},
+                               false);
     current_rule_->get()->msg("");
   }
 
@@ -1516,12 +1545,12 @@ std::any Visitor::visitAction_non_disruptive_setvar_create_init(
     if (ctx->action_non_disruptive_setvar_create_init_value()->VAR_RAW_VALUE()) {
       value_string =
           ctx->action_non_disruptive_setvar_create_init_value()->VAR_RAW_VALUE()->getText();
-    } else {
+    } else if (!ctx->action_non_disruptive_setvar_create_init_value()->VAR_VALUE().empty()) {
       value_string =
           ctx->action_non_disruptive_setvar_create_init_value()->VAR_VALUE().front()->getText();
     }
-    Common::Variant variant;
-    if (std::all_of(value_string.begin(), value_string.end(), ::isdigit)) {
+    if (!value_string.empty() && std::all_of(value_string.begin(), value_string.end(),
+                                             [](unsigned char c) { return std::isdigit(c); })) {
       value_variant = ::atoll(value_string.c_str());
     } else {
       value_variant = value_string;
@@ -1619,11 +1648,12 @@ std::any Visitor::visitAction_non_disruptive_setvar_increase(
 
   // If the value is all of digits, then convert the value_variant to int. Otherwise, convert the
   // value_variant to string.
+  std::string value_string;
   Common::Variant value_variant;
   if (!value_macro.value()) {
-    std::string value_string = ctx->VAR_VALUE()->getText();
-    Common::Variant variant;
-    if (std::all_of(value_string.begin(), value_string.end(), ::isdigit)) {
+    value_string = ctx->VAR_VALUE()->getText();
+    if (!value_string.empty() && std::all_of(value_string.begin(), value_string.end(),
+                                             [](unsigned char c) { return std::isdigit(c); })) {
       value_variant = ::atoll(value_string.c_str());
     } else {
       value_variant = value_string;
@@ -1686,11 +1716,12 @@ std::any Visitor::visitAction_non_disruptive_setvar_decrease(
 
   // If the value is all of digits, then convert the value_variant to int. Otherwise, convert the
   // value_variant to string.
+  std::string value_string;
   Common::Variant value_variant;
   if (!value_macro.value()) {
-    std::string value_string = ctx->VAR_VALUE()->getText();
-    Common::Variant variant;
-    if (std::all_of(value_string.begin(), value_string.end(), ::isdigit)) {
+    value_string = ctx->VAR_VALUE()->getText();
+    if (!value_string.empty() && std::all_of(value_string.begin(), value_string.end(),
+                                             [](unsigned char c) { return std::isdigit(c); })) {
       value_variant = ::atoll(value_string.c_str());
     } else {
       value_variant = value_string;
@@ -2116,6 +2147,13 @@ std::any Visitor::visitAction_non_disruptive_t_trim(
   return EMPTY_STRING;
 }
 
+std::any Visitor::visitAction_non_disruptive_t_auto_decode(
+    Antlr4Gen::SecLangParser::Action_non_disruptive_t_auto_decodeContext* ctx) {
+  auto& transforms = current_rule_->get()->transforms();
+  transforms.emplace_back(std::make_unique<Transformation::AutoDecode>());
+  return EMPTY_STRING;
+}
+
 std::any Visitor::visitAction_non_disruptive_ctl_audit_engine(
     Antlr4Gen::SecLangParser::Action_non_disruptive_ctl_audit_engineContext* ctx) {
   using Option = Wge::AuditLogConfig::AuditEngine;
@@ -2371,8 +2409,9 @@ std::any Visitor::visitAction_non_disruptive_ctl_rule_remove_target_by_id(
   } catch (const std::bad_any_cast& ex) {
     assert(false);
     current_rule_->visitVariableMode(old_visit_variable_mode);
-    return std::format("Expect a variable object, but not. return: {}",
-                       std::any_cast<std::string>(visit_result));
+    std::string detail =
+        visit_result.type() == typeid(std::string) ? std::any_cast<std::string>(visit_result) : "";
+    return std::format("Expect a variable object, but not. return: {}", detail);
   }
 
   current_rule_->visitVariableMode(old_visit_variable_mode);
@@ -2410,8 +2449,9 @@ std::any Visitor::visitAction_non_disruptive_ctl_rule_remove_target_by_tag(
                                       std::make_pair(std::move(tag), std::move(variable_objects))));
   } catch (const std::bad_any_cast& ex) {
     current_rule_->visitVariableMode(old_visit_variable_mode);
-    return std::format("Expect a variable object, but not. return: {}",
-                       std::any_cast<std::string>(visit_result));
+    std::string detail =
+        visit_result.type() == typeid(std::string) ? std::any_cast<std::string>(visit_result) : "";
+    return std::format("Expect a variable object, but not. return: {}", detail);
   }
 
   current_rule_->visitVariableMode(old_visit_variable_mode);
@@ -2917,18 +2957,23 @@ std::any Visitor::visitSec_rule_update_operator_by_id(
     if (pos != std::string::npos) {
       uint64_t first = ::atoll(id_range_str.substr(0, pos).c_str());
       uint64_t last = ::atoll(id_range_str.substr(pos + 1).c_str());
-      for (auto id = first; id <= last; ++id) {
-        current_rule_ = std::make_unique<CurrentRule>(parser_, id);
-        if (current_rule_->get()) {
-          // Clear existing operators
-          current_rule_->get()->clearOperators();
+      if (first <= last) {
+        for (uint64_t id = first;; ++id) {
+          current_rule_ = std::make_unique<CurrentRule>(parser_, id);
+          if (current_rule_->get()) {
+            // Clear existing operators
+            current_rule_->get()->clearOperators();
 
-          // Visit operator
-          std::string error;
-          current_rule_->visitOperatorMode(CurrentRule::VisitOperatorMode::SecRuleUpdateOperator);
-          TRY_NOCATCH(error = std::any_cast<std::string>(visitChildren(ctx)));
-          if (!error.empty()) {
-            return error;
+            // Visit operator
+            std::string error;
+            current_rule_->visitOperatorMode(CurrentRule::VisitOperatorMode::SecRuleUpdateOperator);
+            TRY_NOCATCH(error = std::any_cast<std::string>(visitChildren(ctx)));
+            if (!error.empty()) {
+              return error;
+            }
+          }
+          if (id == last) {
+            break;
           }
         }
       }
@@ -3009,13 +3054,13 @@ std::any Visitor::visitSec_fragment_rule(Antlr4Gen::SecLangParser::Sec_fragment_
   auto pos = sec_rule_text.find("SecFragmentRule");
   if (pos != std::string::npos) {
     sec_rule_text.replace(pos, strlen("SecFragmentRule"), "SecRule");
-  }
 
-  // Remove the fragment rule name from the rule text
-  // The fragment rule name is followed by the first space after SecRule
-  pos = sec_rule_text.find(' ', pos + strlen("SecRule"));
-  if (pos != std::string::npos) {
-    sec_rule_text.erase(pos, name.length() + 1);
+    // Remove the fragment rule name from the rule text
+    // The fragment rule name is followed by the first space after SecRule
+    pos = sec_rule_text.find(' ', pos + strlen("SecRule"));
+    if (pos != std::string::npos) {
+      sec_rule_text.erase(pos, name.length() + 1);
+    }
   }
 
   fragment_rule_text_[name] = std::move(sec_rule_text);

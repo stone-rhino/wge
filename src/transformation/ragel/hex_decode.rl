@@ -108,25 +108,25 @@ static bool hexDecode(std::string_view input, std::string& result) {
   machine hex_decode_stream;
 
   main := |*
-    '0' => { if(count % 2 == 0){result += static_cast<char>(0x00);} else { result.back() |= 0; } ++count; };
-    '1' => { if(count % 2 == 0){result += static_cast<char>(0x10);} else { result.back() |= 1; } ++count; };
-    '2' => { if(count % 2 == 0){result += static_cast<char>(0x20);} else { result.back() |= 2; } ++count; };
-    '3' => { if(count % 2 == 0){result += static_cast<char>(0x30);} else { result.back() |= 3; } ++count; };
-    '4' => { if(count % 2 == 0){result += static_cast<char>(0x40);} else { result.back() |= 4; } ++count; };
-    '5' => { if(count % 2 == 0){result += static_cast<char>(0x50);} else { result.back() |= 5; } ++count; };
-    '6' => { if(count % 2 == 0){result += static_cast<char>(0x60);} else { result.back() |= 6; } ++count; };
-    '7' => { if(count % 2 == 0){result += static_cast<char>(0x70);} else { result.back() |= 7; } ++count; };
-    '8' => { if(count % 2 == 0){result += static_cast<char>(0x80);} else { result.back() |= 8; } ++count; };
-    '9' => { if(count % 2 == 0){result += static_cast<char>(0x90);} else { result.back() |= 9; } ++count; };
-    [aA] => { if(count % 2 == 0){result += static_cast<char>(0xA0);} else { result.back() |= 10; } ++count; };
-    [bB] => { if(count % 2 == 0){result += static_cast<char>(0xB0);} else { result.back() |= 11; } ++count; };
-    [cC] => { if(count % 2 == 0){result += static_cast<char>(0xC0);} else { result.back() |= 12; } ++count; };
-    [dD] => { if(count % 2 == 0){result += static_cast<char>(0xD0);} else { result.back() |= 13; } ++count; };
-    [eE] => { if(count % 2 == 0){result += static_cast<char>(0xE0);} else { result.back() |= 14; } ++count; };
-    [fF] => { if(count % 2 == 0){result += static_cast<char>(0xF0);} else { result.back() |= 15; } ++count; };
+    '0' => { if(count % 2 == 0){result += static_cast<char>(0x00);} else if(!result.empty()) { result.back() |= 0; } ++count; };
+    '1' => { if(count % 2 == 0){result += static_cast<char>(0x10);} else if(!result.empty()) { result.back() |= 1; } ++count; };
+    '2' => { if(count % 2 == 0){result += static_cast<char>(0x20);} else if(!result.empty()) { result.back() |= 2; } ++count; };
+    '3' => { if(count % 2 == 0){result += static_cast<char>(0x30);} else if(!result.empty()) { result.back() |= 3; } ++count; };
+    '4' => { if(count % 2 == 0){result += static_cast<char>(0x40);} else if(!result.empty()) { result.back() |= 4; } ++count; };
+    '5' => { if(count % 2 == 0){result += static_cast<char>(0x50);} else if(!result.empty()) { result.back() |= 5; } ++count; };
+    '6' => { if(count % 2 == 0){result += static_cast<char>(0x60);} else if(!result.empty()) { result.back() |= 6; } ++count; };
+    '7' => { if(count % 2 == 0){result += static_cast<char>(0x70);} else if(!result.empty()) { result.back() |= 7; } ++count; };
+    '8' => { if(count % 2 == 0){result += static_cast<char>(0x80);} else if(!result.empty()) { result.back() |= 8; } ++count; };
+    '9' => { if(count % 2 == 0){result += static_cast<char>(0x90);} else if(!result.empty()) { result.back() |= 9; } ++count; };
+    [aA] => { if(count % 2 == 0){result += static_cast<char>(0xA0);} else if(!result.empty()) { result.back() |= 10; } ++count; };
+    [bB] => { if(count % 2 == 0){result += static_cast<char>(0xB0);} else if(!result.empty()) { result.back() |= 11; } ++count; };
+    [cC] => { if(count % 2 == 0){result += static_cast<char>(0xC0);} else if(!result.empty()) { result.back() |= 12; } ++count; };
+    [dD] => { if(count % 2 == 0){result += static_cast<char>(0xD0);} else if(!result.empty()) { result.back() |= 13; } ++count; };
+    [eE] => { if(count % 2 == 0){result += static_cast<char>(0xE0);} else if(!result.empty()) { result.back() |= 14; } ++count; };
+    [fF] => { if(count % 2 == 0){result += static_cast<char>(0xF0);} else if(!result.empty()) { result.back() |= 15; } ++count; };
     any => {
       // If the input length is odd, we assume the last character is a low 4 bits of a byte
-      if (count % 2 != 0) {
+      if (count % 2 != 0 && !result.empty()) {
         result.back() = result.back() >> 4 & 0x0F;
       }
       state.state_.set(static_cast<size_t>(Wge::Transformation::StreamState::State::COMPLETE));
@@ -186,7 +186,7 @@ hexDecodeStream(std::string_view input, std::string& result,
 
   if (end_stream) {
     // If the input length is odd, we assume the last character is a low 4 bits of a byte
-    if (count % 2 != 0) {
+    if (count % 2 != 0 && !result.empty()) {
       result.back() = result.back() >> 4 & 0x0F;
     }
   }

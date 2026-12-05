@@ -21,7 +21,6 @@
 #pragma once
 
 #include <bitset>
-#include <list>
 #include <memory>
 #include <optional>
 #include <string_view>
@@ -35,6 +34,10 @@
 #include "variable/variable_base.h"
 
 namespace Wge {
+
+namespace Operator {
+class Rx;
+} // namespace Operator
 
 /**
  * The rule class.
@@ -111,6 +114,19 @@ public:
   void initFlags(const Rule& default_action_rule);
 
   /**
+   * Flatten default and rule-specific transformations into effective_transforms_ once during
+   * engine initialization to avoid per-evaluation lookups and allocations.
+   * @param default_action_rule The default action rule for this phase, or nullptr.
+   */
+  void initEffectiveTransforms(const Rule* default_action_rule);
+
+  /**
+   * Initialize per-rule operator fast paths (non-virtual @rx dispatch and PCRE2 match limit) once
+   * during Engine::initRules().
+   */
+  void initFastPaths(uint32_t pcre_match_limit);
+
+  /**
    * Evaluate the rule
    * The evaluation process is as follows:
    * 1. Evaluate the variables
@@ -179,6 +195,13 @@ public:
     return transforms_;
   }
   std::vector<std::unique_ptr<Transformation::TransformBase>>& transforms() { return transforms_; }
+  const std::vector<const Transformation::TransformBase*>& effectiveTransforms() const {
+    return effective_transforms_;
+  }
+  bool hasChain() const { return chain_ != nullptr; }
+  bool hasUnmatchedChain() const {
+    return chain_ != nullptr && (unmatchedChain() || unmatchedMultiChain());
+  }
   bool isIgnoreDefaultTransform() const {
     return flags_.test(static_cast<size_t>(Flags::IGNORE_DEFAULT_TRANSFORM));
   }
@@ -302,10 +325,11 @@ private:
   inline void evaluateVariable(Transaction& t,
                                const std::unique_ptr<Wge::Variable::VariableBase>& var,
                                Common::EvaluateResults& result) const;
-  inline void
-  evaluateTransform(Transaction& t, const Wge::Variable::VariableBase* var,
-                    const Common::EvaluateElement& input, Common::EvaluateElement& output,
-                    std::list<const Transformation::TransformBase*>& transform_list) const;
+  inline bool evaluateTransform(Transaction& t, const Wge::Variable::VariableBase* var,
+                                const Common::EvaluateElement& input,
+                                Common::EvaluateElement& output,
+                                Transaction::TransformList& transform_list,
+                                bool record_transforms) const;
   inline void evaluateOperator(Transaction& t, const Common::Variant& var_value,
                                const std::unique_ptr<Wge::Variable::VariableBase>& var,
                                Operator::OperatorBase::Results& results) const;
@@ -396,6 +420,7 @@ private:
 
   std::vector<std::unique_ptr<Variable::VariableBase>> variables_;
   std::vector<std::unique_ptr<Transformation::TransformBase>> transforms_;
+  std::vector<const Transformation::TransformBase*> effective_transforms_;
   std::vector<std::unique_ptr<Operator::OperatorBase>> operators_;
   std::vector<const Action::ActionBase*> matched_branch_actions_;
   std::vector<const Action::ActionBase*> unmatched_branch_actions_;
@@ -403,6 +428,10 @@ private:
   // Chains the current rule with the rule that immediately follows it, creating a rule chain.
   // Chained rules allow for more complex processing logic.
   std::unique_ptr<Rule> chain_;
+
+  // Direct non-virtual fast-path pointer for single non-macro, non-capturing @rx rules.
+  const Operator::Rx* fast_rx_op_{nullptr};
+  bool fast_rx_is_not_{false};
 
   // Details (Cold Data)
 private:
@@ -421,20 +450,20 @@ private:
     // 5 - NOTICE
     // 6 - INFO
     // 7 - DEBUG
-    Severity severity_;
+    Severity severity_{Severity::DEBUG};
 
     // Specifies the relative accuracy level of the rule related to false positives/negatives. The
     // value is a string based on a numeric scale (1-9 where 9 is very strong and 1 has many false
     // positives).
-    uint8_t accuracy_;
+    uint8_t accuracy_{0};
 
     // Specifies the relative maturity level of the rule related to the length of time a rule has
     // been public and the amount of testing it has received. The value is a string based on a
     // numeric scale (1-9 where 9 is extensively tested and 1 is a brand new experimental rule).
-    uint8_t maturity_;
+    uint8_t maturity_{0};
 
     // The line number of the rule in the configuration file.
-    int line_;
+    int line_{0};
 
     // The file path of the rule.
     std::string_view file_path_;

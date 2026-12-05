@@ -32,29 +32,49 @@ Scanner::Scanner(std::string_view pattern, bool case_less, bool captrue) {
   options.set_never_capture(!captrue);
   options.set_log_errors(false);
   re2_ = std::make_unique<RE2>(pattern, options);
+  if (re2_->ok()) {
+    capture_group_count_ = re2_->NumberOfCapturingGroups();
+    prefilter_ = RegexPrefilter::compile(pattern, case_less);
+  }
 }
 
 void Scanner::match(std::string_view subject,
                     std::vector<std::pair<size_t, size_t>>& result) const {
   assert(re2_->ok());
-  int groups = re2_->NumberOfCapturingGroups();
-  std::vector<re2::StringPiece> submatch(groups + 1); // +1 for full match
+  // Run fast earliest-match DFA check first to avoid BitState/submatch overhead on non-matches.
+  if (!re2_->Match(subject, 0, subject.size(), RE2::UNANCHORED, nullptr, 0))
+    [[likely]] { return; }
 
-  bool matched =
-      re2_->Match(subject, 0, subject.size(), RE2::UNANCHORED, submatch.data(), submatch.size());
-
-  if (matched) {
-    for (size_t i = 0; i < submatch.size(); ++i) {
-      size_t from = submatch[i].data() ? (submatch[i].data() - subject.data()) : 0;
-      size_t to = from + submatch[i].size();
-      result.emplace_back(from, to);
+  constexpr size_t kStackSubmatchCount = 16;
+  const size_t submatch_count = static_cast<size_t>(capture_group_count_) + 1;
+  re2::StringPiece stack_submatch[kStackSubmatchCount];
+  std::vector<re2::StringPiece> heap_submatch;
+  re2::StringPiece* submatch = stack_submatch;
+  if (submatch_count > kStackSubmatchCount)
+    [[unlikely]] {
+      heap_submatch.resize(submatch_count);
+      submatch = heap_submatch.data();
     }
-  }
+
+  bool matched = re2_->Match(subject, 0, subject.size(), RE2::UNANCHORED, submatch,
+                             static_cast<int>(submatch_count));
+
+  if (matched)
+    [[likely]] {
+      result.reserve(result.size() + submatch_count);
+      for (size_t i = 0; i < submatch_count; ++i) {
+        size_t from = submatch[i].data() ? (submatch[i].data() - subject.data()) : 0;
+        size_t to = from + submatch[i].size();
+        result.emplace_back(from, to);
+      }
+    }
 }
 
 bool Scanner::match(std::string_view subject) const {
   assert(re2_->ok());
-  return RE2::PartialMatch(subject, *re2_);
+  if (subject.size() < prefilter_.minLen())
+    [[unlikely]] { return false; }
+  return re2_->Match(subject, 0, subject.size(), RE2::UNANCHORED, nullptr, 0);
 }
 } // namespace Re2
 } // namespace Common

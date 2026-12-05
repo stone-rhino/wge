@@ -218,35 +218,31 @@
 
 static void removeLastDir(char*& r, const std::string& result) {
   std::string_view result_view(result.data(), r - result.data());
-  auto pos = result_view.find_last_of(SLASH);
-  if (pos == result_view.size() - 1) {
-    // If the last character is a slash, we need to skip it
-    pos = result_view.find_last_of(SLASH, pos - 1);
+  if (result_view.empty()) {
+    *r++ = DOT;
+    *r++ = DOT;
+    return;
   }
-  if (pos != std::string_view::npos) {
-    if (pos == result_view.size() - 3 && result_view[pos + 1] == '.' &&
-        result_view[pos + 2] == '.') {
-      // If the last part is "/..", we need to append "/.."
+  if (result_view.size() == 1 && result_view[0] == SLASH) {
+    return;
+  }
+
+  const bool trailing_slash = (result_view.back() == SLASH);
+  std::string_view view =
+      trailing_slash ? result_view.substr(0, result_view.size() - 1) : result_view;
+  const auto pos = view.find_last_of(SLASH);
+  const std::string_view last_comp = (pos == std::string_view::npos) ? view : view.substr(pos + 1);
+
+  if (last_comp == "..") {
+    if (!trailing_slash) {
       *r++ = SLASH;
-      *r++ = DOT;
-      *r++ = DOT;
-    } else {
-      r = const_cast<char*>(result_view.data() + pos + 1);
     }
+    *r++ = DOT;
+    *r++ = DOT;
+  } else if (pos != std::string_view::npos) {
+    r = const_cast<char*>(result_view.data() + pos + 1);
   } else {
-    if (result_view.empty()) {
-      *r++ = DOT;
-      *r++ = DOT;
-    } else {
-      if (result_view == "..") {
-        // If the result is just "..", we need to append "/.."
-        *r++ = SLASH;
-        *r++ = DOT;
-        *r++ = DOT;
-      } else {
-        r = const_cast<char*>(result_view.data());
-      }
-    }
+    r = const_cast<char*>(result_view.data());
   }
 }
 

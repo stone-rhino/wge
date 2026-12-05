@@ -36,6 +36,7 @@ public:
   }
 
   bool convertToInt() const override { return true; }
+  bool transformEmpty() const override { return true; }
 
   std::unique_ptr<StreamState, std::function<void(StreamState*)>> newStream() const override;
   StreamResult evaluateStream(std::string_view input, std::string& output, StreamState& state,

@@ -20,19 +20,26 @@
  */
 #pragma once
 
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cstring>
 #include <forward_list>
 #include <functional>
 #include <memory>
 #include <optional>
 #include <string_view>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #include <variant>
 #include <vector>
 
+#include <absl/container/inlined_vector.h>
 #include <boost/unordered/unordered_flat_map.hpp>
 #include <boost/unordered/unordered_flat_set.hpp>
 
+#include "common/empty_string.h"
 #include "common/evaluate_result.h"
 #include "common/property_store.h"
 #include "common/property_tree.h"
@@ -40,6 +47,7 @@
 #include "common/ragel/multi_part.h"
 #include "common/ragel/query_param.h"
 #include "common/ragel/xml.h"
+#include "common/regex_prefilter.h"
 #include "common/variant.h"
 #include "config.h"
 #include "http_extractor.h"
@@ -69,6 +77,13 @@ protected:
 public:
   ~Transaction();
 
+  /**
+   * Reset all per-request transaction state so this Transaction instance can be reused across
+   * requests (e.g. in Envoy worker-thread pools) with zero heap reallocations and identical
+   * semantics to a fresh Engine::makeTransaction().
+   */
+  void reset();
+
 public:
   // The connection info
   // At the ProcessConnection method, we store the downstream ip, downstream port, upstream ip, and
@@ -76,8 +91,8 @@ public:
   struct ConnectionInfo {
     std::string_view downstream_ip_;
     std::string_view upstream_ip_;
-    short downstream_port_;
-    short upstream_port_;
+    short downstream_port_{0};
+    short upstream_port_{0};
   };
 
   // The request line info
@@ -100,6 +115,8 @@ public:
     std::string_view protocol_;
   };
 
+  using TransformList = absl::InlinedVector<const Transformation::TransformBase*, 4>;
+
   // For the MATCHED_VAR_NAME, MATCHED_VAR, MATCHED_VARS_NAMES, MATCHED_VARS
   struct MatchedVariable {
     // The matched variable
@@ -115,40 +132,107 @@ public:
     std::string_view captured_value_;
 
     // The list of transformations that applied to the matched variable
-    std::list<const Transformation::TransformBase*> transform_list_;
+    TransformList transform_list_;
 
     MatchedVariable(const Variable::VariableBase* variable,
                     const Common::EvaluateElement& original_value,
                     const Common::EvaluateElement& transformed_value,
-                    std::string_view captured_value,
-                    std::list<const Transformation::TransformBase*>&& transform_list)
+                    std::string_view captured_value, TransformList&& transform_list)
         : variable_(variable), original_value_(original_value),
           transformed_value_(transformed_value), captured_value_(captured_value),
           transform_list_(std::move(transform_list)) {}
+
+    MatchedVariable(const Variable::VariableBase* variable,
+                    const Common::EvaluateElement& original_value,
+                    const Common::EvaluateElement& transformed_value,
+                    std::string_view captured_value, const TransformList& transform_list)
+        : variable_(variable), original_value_(original_value),
+          transformed_value_(transformed_value), captured_value_(captured_value),
+          transform_list_(transform_list) {}
   };
 
-  struct TransformCacheKey {
-    std::string_view input_data_view_;
-    const char* transformation_name_;
+  // Zero-allocation 64-set x 2-way (128-slot) generation-stamped inline memoization cache for
+  // transformations. Default-constructed string_view (data() == nullptr) caches a no-op/failed
+  // transformation; non-null string_view caches the interned transformed value.
+  class InlineTransformCache {
+  public:
+    static constexpr size_t kSetBits = 6;
+    static constexpr size_t kSets = 1ULL << kSetBits;
+    static constexpr size_t kSlots = kSets * 2;
 
-    TransformCacheKey(std::string_view input_data_view, const char* transformation_name)
-        : input_data_view_(input_data_view), transformation_name_(transformation_name) {}
-
-    bool operator==(const TransformCacheKey& other) const {
-      return input_data_view_.data() == other.input_data_view_.data() &&
-             input_data_view_.size() == other.input_data_view_.size() &&
-             transformation_name_ == other.transformation_name_;
+    inline bool find(const char* data, uint64_t size_and_id, std::string_view& out_value) const {
+      const size_t base = setIndex(data, size_and_id) << 1;
+      const uint16_t gen = cur_gen_;
+      if (slot_gen_[base] == gen && keys_data_[base] == data &&
+          keys_size_id_[base] == size_and_id)
+        [[likely]] {
+          out_value = values_[base].sv;
+          return true;
+        }
+      if (slot_gen_[base + 1] == gen && keys_data_[base + 1] == data &&
+          keys_size_id_[base + 1] == size_and_id) {
+        out_value = values_[base + 1].sv;
+        return true;
+      }
+      return false;
     }
 
-    friend size_t hash_value(const TransformCacheKey& key) {
-      return std::hash<const void*>()(key.input_data_view_.data()) ^
-             (std::hash<size_t>()(key.input_data_view_.size()) << 2) ^
-             (std::hash<const char*>()(key.transformation_name_) << 4);
+    inline void insert(const char* data, uint64_t size_and_id, std::string_view value) {
+      const size_t set = setIndex(data, size_and_id);
+      const size_t base = set << 1;
+      const uint16_t gen = cur_gen_;
+      size_t slot;
+      if (slot_gen_[base] != gen) {
+        slot = base;
+      } else if (slot_gen_[base + 1] != gen) {
+        slot = base + 1;
+      } else {
+        const uint64_t bit = 1ULL << set;
+        const size_t victim = (victim_bits_ & bit) ? 1U : 0U;
+        victim_bits_ ^= bit;
+        slot = base + victim;
+      }
+      slot_gen_[slot] = gen;
+      keys_data_[slot] = data;
+      keys_size_id_[slot] = size_and_id;
+      std::construct_at(&values_[slot].sv, value);
     }
+
+    inline void reset() {
+      if (++cur_gen_ == 0)
+        [[unlikely]] {
+          std::memset(slot_gen_, 0, sizeof(slot_gen_));
+          cur_gen_ = 1;
+        }
+      victim_bits_ = 0;
+    }
+
+  private:
+    static inline size_t setIndex(const char* data, uint64_t size_and_id) {
+      uint64_t h =
+          (static_cast<uint64_t>(reinterpret_cast<uintptr_t>(data)) * 0x9e3779b97f4a7c15ULL) ^
+          (size_and_id * 0xbf58476d1ce4e5b9ULL);
+      return static_cast<size_t>(h >> (64 - kSetBits));
+    }
+
+    union StringViewSlot {
+      uint8_t uninit;
+      std::string_view sv;
+      StringViewSlot() {}
+    };
+
+    // Only slot_gen_ (256B), cur_gen_ (2B), and victim_bits_ (8B) are initialized in ctor.
+    uint16_t slot_gen_[kSlots]{};
+    uint16_t cur_gen_{1};
+    uint64_t victim_bits_{0};
+    const char* keys_data_[kSlots];
+    uint64_t keys_size_id_[kSlots];
+    StringViewSlot values_[kSlots];
   };
 
-  using TransformCache =
-      boost::unordered_flat_map<TransformCacheKey, std::optional<Common::EvaluateElement>>;
+  using TransformCache = InlineTransformCache;
+  using HeaderList = absl::InlinedVector<std::pair<std::string_view, std::string_view>, 16>;
+  using CookieList = absl::InlinedVector<std::pair<std::string_view, std::string_view>, 8>;
 
   /**
    * The log callback
@@ -273,21 +357,86 @@ public:
   std::string_view getRequestBody() const { return request_body_; }
   std::string_view getResponseBody() const { return response_body_; }
   const ResponseLineInfo& getResponseLineInfo() const { return response_line_info_; }
-  const Common::Ragel::QueryParam& getBodyQueryParam() const { return body_query_param_; }
-  const Common::Ragel::MultiPart& getBodyMultiPart() const { return body_multi_part_; }
-  const Common::Ragel::Xml& getBodyXml() const { return body_xml_; }
-  const Common::Ragel::Json& getBodyJson() const { return body_json_; }
+  const Common::Ragel::QueryParam& getBodyQueryParam() const {
+    if (body_query_param_.has_value())
+      [[unlikely]] { return *body_query_param_; }
+    static const Common::Ragel::QueryParam kEmpty;
+    return kEmpty;
+  }
+  const Common::Ragel::MultiPart& getBodyMultiPart() const {
+    if (body_multi_part_.has_value())
+      [[unlikely]] { return *body_multi_part_; }
+    static const Common::Ragel::MultiPart kEmpty;
+    return kEmpty;
+  }
+  const Common::Ragel::Xml& getBodyXml() const {
+    if (body_xml_.has_value())
+      [[unlikely]] { return *body_xml_; }
+    static const Common::Ragel::Xml kEmpty;
+    return kEmpty;
+  }
+  const Common::Ragel::Json& getBodyJson() const {
+    if (body_json_.has_value())
+      [[unlikely]] { return *body_json_; }
+    static const Common::Ragel::Json kEmpty;
+    return kEmpty;
+  }
   const std::string& getReqBodyErrorMsg() const { return req_body_error_msg_; }
   const std::unordered_multimap<std::string_view, std::string_view>& getCookies() const {
     initCookies();
     return *cookies_;
   }
+  const CookieList& getCookiesList() const {
+    initCookiesList();
+    return *cookies_list_;
+  }
+  const HeaderList& getRequestHeadersList() const {
+    initRequestHeadersList();
+    return *request_headers_list_;
+  }
+  const HeaderList& getResponseHeadersList() const {
+    initResponseHeadersList();
+    return *response_headers_list_;
+  }
+  std::vector<std::pair<size_t, size_t>>& getRxMatchScratch() { return rx_match_scratch_; }
+  Common::EvaluateResults& getRuleEvalScratch() { return rule_eval_scratch_; }
+  const Common::ByteMask256& getByteMask(std::string_view subject) const {
+    if (subject.empty())
+      [[unlikely]] {
+        static constexpr Common::ByteMask256 kEmptyMask{};
+        return kEmptyMask;
+      }
+    const size_t slot = ((reinterpret_cast<uintptr_t>(subject.data()) * 0x9e3779b97f4a7c15ULL) ^
+                         (subject.size() * 0xbf58476d1ce4e5b9ULL)) >>
+                        (64 - kByteMaskCacheBits);
+    const uint16_t gen = byte_mask_cur_gen_;
+    if (byte_mask_gen_[slot] != gen || byte_mask_keys_[slot] != subject.data() ||
+        byte_mask_sizes_[slot] != subject.size())
+      [[unlikely]] {
+        byte_mask_gen_[slot] = gen;
+        byte_mask_keys_[slot] = subject.data();
+        byte_mask_sizes_[slot] = subject.size();
+        std::construct_at(&byte_mask_vals_[slot].val, Common::ByteMask256::compute(subject));
+      }
+    return byte_mask_vals_[slot].val;
+  }
 
   // Current evaluation state
 public:
   const Engine& getEngine() const { return engine_; }
+  RulePhaseType getCurrentPhase() const { return current_phase_; }
   const Rule* getCurrentEvaluateRule() const { return current_rule_; }
-  void setCurrentEvaluateRule(const Rule* rule) { current_rule_ = rule; }
+  void setCurrentEvaluateRule(const Rule* rule) {
+    current_rule_ = rule;
+    if (removed_rule_targets_.empty() || rule == nullptr)
+      [[likely]] { current_rule_removed_targets_ = nullptr; }
+    else {
+      auto it = removed_rule_targets_.find(rule);
+      current_rule_removed_targets_ =
+          (it != removed_rule_targets_.end()) ? &it->second : nullptr;
+    }
+  }
+  bool currentRuleHasRemovedTargets() const { return current_rule_removed_targets_ != nullptr; }
 
   /**
    * Create or update a variable in the transient transaction collection.
@@ -301,7 +450,14 @@ public:
    * @param index the index of the variable.
    * @param value the value of the variable.
    */
-  void setVariable(const std::string& ns, size_t index, const Common::Variant& value);
+  void setVariable(const std::string& ns, size_t index, const Common::Variant& value) {
+    if (ns.empty())
+      [[likely]] {
+        default_tx_variables_.set(index, value);
+        return;
+      }
+    setVariableSlow(ns, index, value);
+  }
 
   /**
    * Create or update a variable in the transient transaction collection.
@@ -325,7 +481,14 @@ public:
    * @param ns the variable namespace.
    * @param index the index of the variable.
    */
-  void removeVariable(const std::string& ns, size_t index);
+  void removeVariable(const std::string& ns, size_t index) {
+    if (ns.empty())
+      [[likely]] {
+        default_tx_variables_.remove(index);
+        return;
+      }
+    removeVariableSlow(ns, index);
+  }
 
   /**
    * Remove a variable from the transient transaction collection
@@ -348,7 +511,14 @@ public:
    * @param index the index of the variable.
    * @param value the int64_t value to increase.
    */
-  void increaseVariable(const std::string& ns, size_t index, int64_t value = 1);
+  void increaseVariable(const std::string& ns, size_t index, int64_t value = 1) {
+    if (ns.empty())
+      [[likely]] {
+        default_tx_variables_.increase(index, value);
+        return;
+      }
+    increaseVariableSlow(ns, index, value);
+  }
 
   /**
    * Increase the value of a variable in the transient transaction collection
@@ -370,7 +540,11 @@ public:
    * @param index the index of the variable.
    * @return the value of the variable. if the variable does not exist, return an empty variant.
    */
-  const Common::Variant& getVariable(const std::string& ns, size_t index) const;
+  const Common::Variant& getVariable(const std::string& ns, size_t index) const {
+    if (ns.empty())
+      [[likely]] { return default_tx_variables_.get(index); }
+    return getVariableSlow(ns, index);
+  }
 
   /**
    * Get the value of a variable in the transient transaction collection
@@ -409,7 +583,11 @@ public:
    * @param index the index of the variable.
    * @return true if the variable exists, false otherwise.
    */
-  bool hasVariable(const std::string& ns, size_t index) const;
+  bool hasVariable(const std::string& ns, size_t index) const {
+    if (ns.empty())
+      [[likely]] { return default_tx_variables_.has(index); }
+    return hasVariableSlow(ns, index);
+  }
 
   /**
    * Check if the variable exists in the transient transaction collection
@@ -453,8 +631,13 @@ public:
                            RuleChainIndexType rule_chain_index,
                            const Common::EvaluateElement& original_value,
                            const Common::EvaluateElement& transformed_value,
-                           std::string_view captured_value,
-                           std::list<const Transformation::TransformBase*>&& transform_list);
+                           std::string_view captured_value, TransformList&& transform_list);
+
+  void pushMatchedVariable(const Variable::VariableBase* variable,
+                           RuleChainIndexType rule_chain_index,
+                           const Common::EvaluateElement& original_value,
+                           const Common::EvaluateElement& transformed_value,
+                           std::string_view captured_value, const TransformList& transform_list);
 
   /**
    * Add a matched operator property tree node.
@@ -463,10 +646,13 @@ public:
    * @param optree the matched operator property tree node.
    */
   void pushMatchedOPTree(RuleChainIndexType rule_chain_index, const Common::PropertyTree* optree) {
-    auto& optrees =
-        matched_optrees_.try_emplace(rule_chain_index, std::vector<const Common::PropertyTree*>())
-            .first->second;
-    optrees.emplace_back(optree);
+    assert(rule_chain_index >= -1);
+    const size_t idx = static_cast<size_t>(rule_chain_index + 1);
+    if (idx >= matched_optrees_.size()) {
+      matched_optrees_.resize(idx + 1);
+    }
+    matched_optrees_[idx].emplace_back(optree);
+    rule_dirty_flags_ |= kDirtyMatchedOP;
   }
 
   /**
@@ -476,10 +662,13 @@ public:
    * @param vptree the matched variable property tree node.
    */
   void pushMatchedVPTree(RuleChainIndexType rule_chain_index, const Common::PropertyTree* vptree) {
-    auto& vptrees =
-        matched_vptrees_.try_emplace(rule_chain_index, std::vector<const Common::PropertyTree*>())
-            .first->second;
-    vptrees.emplace_back(vptree);
+    assert(rule_chain_index >= -1);
+    const size_t idx = static_cast<size_t>(rule_chain_index + 1);
+    if (idx >= matched_vptrees_.size()) {
+      matched_vptrees_.resize(idx + 1);
+    }
+    matched_vptrees_[idx].emplace_back(vptree);
+    rule_dirty_flags_ |= kDirtyMatchedVP;
   }
 
   /**
@@ -487,9 +676,11 @@ public:
    * @return the matched variables.
    */
   const std::vector<MatchedVariable>& getMatchedVariables(int rule_chain_index) const {
-    auto iter = matched_variables_.find(rule_chain_index);
-    if (iter != matched_variables_.end()) {
-      return iter->second;
+    if (rule_chain_index >= -1) {
+      const size_t idx = static_cast<size_t>(rule_chain_index + 1);
+      if (idx < matched_variables_.size()) {
+        return matched_variables_[idx];
+      }
     }
 
     static const std::vector<MatchedVariable> empty_vector;
@@ -501,9 +692,11 @@ public:
    * @return the matched operator property tree nodes.
    */
   const std::vector<const Common::PropertyTree*>& getMatchedOPTrees(int rule_chain_index) const {
-    auto iter = matched_optrees_.find(rule_chain_index);
-    if (iter != matched_optrees_.end()) {
-      return iter->second;
+    if (rule_chain_index >= -1) {
+      const size_t idx = static_cast<size_t>(rule_chain_index + 1);
+      if (idx < matched_optrees_.size()) {
+        return matched_optrees_[idx];
+      }
     }
 
     static const std::vector<const Common::PropertyTree*> empty_vector;
@@ -515,9 +708,11 @@ public:
    * @return the matched variable property tree nodes.
    */
   const std::vector<const Common::PropertyTree*>& getMatchedVPTrees(int rule_chain_index) const {
-    auto iter = matched_vptrees_.find(rule_chain_index);
-    if (iter != matched_vptrees_.end()) {
-      return iter->second;
+    if (rule_chain_index >= -1) {
+      const size_t idx = static_cast<size_t>(rule_chain_index + 1);
+      if (idx < matched_vptrees_.size()) {
+        return matched_vptrees_[idx];
+      }
     }
 
     static const std::vector<const Common::PropertyTree*> empty_vector;
@@ -530,10 +725,13 @@ public:
    * @param end_rule_chain_index the end chain index of the rule. (exclusive)
    */
   void clearMatchedVariables(int start_rule_chain_index, int end_rule_chain_index) {
-    for (int i = start_rule_chain_index; i < end_rule_chain_index; ++i) {
-      auto iter = matched_variables_.find(i);
-      if (iter != matched_variables_.end()) {
-        iter->second.clear();
+    if ((rule_dirty_flags_ & kDirtyMatchedVars) == 0) {
+      return;
+    }
+    for (int i = std::max(start_rule_chain_index, -1); i < end_rule_chain_index; ++i) {
+      const size_t idx = static_cast<size_t>(i + 1);
+      if (idx < matched_variables_.size()) {
+        matched_variables_[idx].clear();
       }
     }
   }
@@ -544,10 +742,13 @@ public:
    * @param end_rule_chain_index the end chain index of the rule. (exclusive)
    */
   void clearMatchedOPTrees(int start_rule_chain_index, int end_rule_chain_index) {
-    for (int i = start_rule_chain_index; i < end_rule_chain_index; ++i) {
-      auto iter = matched_optrees_.find(i);
-      if (iter != matched_optrees_.end()) {
-        iter->second.clear();
+    if ((rule_dirty_flags_ & kDirtyMatchedOP) == 0) {
+      return;
+    }
+    for (int i = std::max(start_rule_chain_index, -1); i < end_rule_chain_index; ++i) {
+      const size_t idx = static_cast<size_t>(i + 1);
+      if (idx < matched_optrees_.size()) {
+        matched_optrees_[idx].clear();
       }
     }
   }
@@ -558,10 +759,13 @@ public:
    * @param end_rule_chain_index the end chain index of the rule. (exclusive)
    */
   void clearMatchedVPTrees(int start_rule_chain_index, int end_rule_chain_index) {
-    for (int i = start_rule_chain_index; i < end_rule_chain_index; ++i) {
-      auto iter = matched_vptrees_.find(i);
-      if (iter != matched_vptrees_.end()) {
-        iter->second.clear();
+    if ((rule_dirty_flags_ & kDirtyMatchedVP) == 0) {
+      return;
+    }
+    for (int i = std::max(start_rule_chain_index, -1); i < end_rule_chain_index; ++i) {
+      const size_t idx = static_cast<size_t>(i + 1);
+      if (idx < matched_vptrees_.size()) {
+        matched_vptrees_[idx].clear();
       }
     }
   }
@@ -573,6 +777,7 @@ public:
    */
   void setReference(const std::string& name, const Common::PropertyTree* reference) {
     tx_references_[name] = reference;
+    rule_dirty_flags_ |= kDirtyRefs;
   }
 
   /**
@@ -618,6 +823,7 @@ public:
    * @param full_name the variable that specify by full name will be checked.
    * @return true if the rule's target is removed, false otherwise.
    */
+  bool hasRuleTargetRemoved() const { return !removed_rule_targets_.empty(); }
   bool isRuleTargetRemoved(const Rule* rule, Variable::FullName full_name) const;
 
   /**
@@ -652,13 +858,27 @@ public:
 
   // Configuration options by ctl action
 public:
-  void setRequestBodyProcessor(BodyProcessorType type) { request_body_processor_ = type; }
+  void setRequestBodyProcessor(BodyProcessorType type) {
+    request_body_processor_ = type;
+    ++body_processor_gen_;
+  }
   BodyProcessorType getRequestBodyProcessor() const { return *request_body_processor_; }
   void setParseXmlIntoArgs(ParseXmlIntoArgsOption option) { parse_xml_into_args_ = option; }
   ParseXmlIntoArgsOption getParseXmlIntoArgs() const;
 
 public:
   std::string_view getUniqueId() const;
+  Common::EvaluationBudget& evaluationBudget() { return evaluation_budget_; }
+  const Common::EvaluationBudget& evaluationBudget() const { return evaluation_budget_; }
+  const Common::TransactionStats& stats() const { return stats_; }
+  Common::TransactionStats& mutableStats() { return stats_; }
+  bool isInterrupted() const noexcept { return is_interrupted_; }
+  bool isAntiDosTriggered() const noexcept {
+    return request_line_info_.query_params_.isParamLimitExceeded() ||
+           (body_query_param_.has_value() && body_query_param_->isParamLimitExceeded()) ||
+           (body_multi_part_.has_value() && body_multi_part_->isPartLimitExceeded()) ||
+           (body_xml_.has_value() && body_xml_->isDepthLimitExceeded());
+  }
   AdditionalCondCallback getAdditionalCond() const { return additional_cond_; }
   void* getAdditionalCondUserdata() const { return additional_cond_user_data_; }
 
@@ -668,6 +888,17 @@ public:
    * @return the string view of the interned string.
    */
   std::string_view internString(std::string&& str) {
+    const size_t sz = str.size();
+    if (sz == 0) {
+      return EMPTY_STRING;
+    }
+    if (string_arena_used_ + sz <= sizeof(string_arena_))
+      [[likely]] {
+        char* dst = string_arena_ + string_arena_used_;
+        ::memcpy(dst, str.data(), sz);
+        string_arena_used_ += sz;
+        return std::string_view(dst, sz);
+      }
     string_pool_.emplace_front(std::move(str));
     return string_pool_.front();
   }
@@ -680,12 +911,28 @@ public:
   }
 
 private:
+  void setVariableSlow(const std::string& ns, size_t index, const Common::Variant& value);
+  void removeVariableSlow(const std::string& ns, size_t index);
+  void increaseVariableSlow(const std::string& ns, size_t index, int64_t value);
+  const Common::Variant& getVariableSlow(const std::string& ns, size_t index) const;
+  bool hasVariableSlow(const std::string& ns, size_t index) const;
   void initUniqueId() const;
   inline bool process(RulePhaseType phase);
+  void clearRuleDirtyState();
+  uint32_t checkGateBucketsNonEmpty(uint32_t bucket_mask) const;
+  void computeGateBucketMask(uint8_t bucket, size_t& out_max_len,
+                             Common::ByteMask256& out_mask) const;
+  void initSingleHeaderGate(bool is_resp, uint32_t& out_present, size_t* out_max_len,
+                            Common::ByteMask256* out_mask, Common::ByteMask256* out_lower_mask,
+                            uint8_t* out_triggers, RulePhaseType phase) const;
   inline std::optional<size_t> getLocalVariableIndex(const std::string& ns,
                                                      const std::string& key) const;
   inline size_t getOrCreateLocalVariableIndex(const std::string& ns, const std::string& key);
+  void initCookiesList() const;
   void initCookies() const;
+  void initRequestHeadersList() const;
+  void initResponseHeadersList() const;
+  inline void flushEngineMetrics();
   inline std::optional<bool> doDisruptive(const Rule& rule, const Rule* default_action);
 
   // Http transaction data
@@ -697,12 +944,32 @@ private:
   ResponseLineInfo response_line_info_;
   std::string_view request_body_;
   std::string_view response_body_;
-  Common::Ragel::QueryParam body_query_param_;
-  Common::Ragel::MultiPart body_multi_part_;
-  Common::Ragel::Xml body_xml_;
-  Common::Ragel::Json body_json_;
+  std::optional<Common::Ragel::QueryParam> body_query_param_;
+  std::optional<Common::Ragel::MultiPart> body_multi_part_;
+  std::optional<Common::Ragel::Xml> body_xml_;
+  std::optional<Common::Ragel::Json> body_json_;
   std::string req_body_error_msg_;
   mutable std::optional<std::unordered_multimap<std::string_view, std::string_view>> cookies_;
+  mutable std::optional<CookieList> cookies_list_;
+  mutable std::optional<HeaderList> request_headers_list_;
+  mutable std::optional<HeaderList> response_headers_list_;
+  std::vector<std::pair<size_t, size_t>> rx_match_scratch_;
+  Common::EvaluateResults rule_eval_scratch_;
+
+  static constexpr size_t kByteMaskCacheBits = 6;
+  static constexpr size_t kByteMaskCacheSize = 1ULL << kByteMaskCacheBits;
+  union ByteMaskSlot {
+    uint8_t uninit;
+    Common::ByteMask256 val;
+    ByteMaskSlot() {}
+  };
+  // Generation-stamped 64-slot byte-mask cache: only 128B of slot generations zeroed in ctor,
+  // and O(1) generation bump in reset().
+  mutable uint16_t byte_mask_gen_[kByteMaskCacheSize]{};
+  mutable uint16_t byte_mask_cur_gen_{1};
+  mutable const char* byte_mask_keys_[kByteMaskCacheSize];
+  mutable size_t byte_mask_sizes_[kByteMaskCacheSize];
+  mutable ByteMaskSlot byte_mask_vals_[kByteMaskCacheSize];
 
   // Current evaluation state
 private:
@@ -710,27 +977,192 @@ private:
   RulePhaseType current_phase_{1};
   const Rule* current_rule_{nullptr};
 
-  struct TxVariables {
-    std::vector<Common::Variant> variables_;
-    std::unordered_map<std::string, size_t> local_index_;
-    std::unordered_map<size_t, std::string> local_index_reverse_;
+  struct TransparentStringHash {
+    using is_transparent = void;
+    size_t operator()(std::string_view sv) const noexcept {
+      return std::hash<std::string_view>{}(sv);
+    }
+    size_t operator()(const std::string& s) const noexcept {
+      return std::hash<std::string_view>{}(s);
+    }
   };
+  struct TransparentStringEqual {
+    using is_transparent = void;
+    bool operator()(std::string_view a, std::string_view b) const noexcept { return a == b; }
+  };
+
+  struct TxVariables {
+    static_assert(std::is_trivially_copyable_v<Common::Variant> &&
+                  std::is_trivially_destructible_v<Common::Variant>);
+    static constexpr size_t kInlineWords = 3; // 192 inline slots (covers OWASP CRS literal TX vars)
+    static constexpr size_t kInlineCapacity = kInlineWords * 64;
+
+    union VariantSlot {
+      uint8_t uninit;
+      Common::Variant val;
+      VariantSlot() {}
+    };
+
+    // Only present_bits_ (24B) is zeroed in ctor; inline_vals_ (4.6KB) is lazily populated.
+    uint64_t present_bits_[kInlineWords]{0, 0, 0};
+    size_t literal_size_{0};
+    size_t total_size_{0};
+    VariantSlot inline_vals_[kInlineCapacity];
+    std::vector<Common::Variant> overflow_;
+    boost::unordered_flat_map<std::string, size_t, TransparentStringHash, TransparentStringEqual>
+        local_index_;
+    std::vector<std::string> local_index_reverse_;
+
+    inline void initLiteralSize(size_t size) {
+      literal_size_ = size;
+      total_size_ = size;
+      if (size > kInlineCapacity)
+        [[unlikely]] { overflow_.resize(size - kInlineCapacity); }
+    }
+
+    inline void resetToLiteralSize() {
+      present_bits_[0] = 0;
+      present_bits_[1] = 0;
+      present_bits_[2] = 0;
+      total_size_ = literal_size_;
+      if (!overflow_.empty())
+        [[unlikely]] {
+          const size_t target_overflow =
+              (literal_size_ > kInlineCapacity) ? (literal_size_ - kInlineCapacity) : 0;
+          overflow_.assign(target_overflow, EMPTY_VARIANT);
+        }
+      if (!local_index_.empty())
+        [[unlikely]] {
+          local_index_.clear();
+          local_index_reverse_.clear();
+        }
+    }
+
+    inline size_t appendEmpty() {
+      const size_t idx = total_size_++;
+      if (idx >= kInlineCapacity)
+        [[unlikely]] { overflow_.emplace_back(); }
+      return idx;
+    }
+
+    inline bool has(size_t index) const {
+      assert(index < total_size_);
+      if (index < kInlineCapacity)
+        [[likely]] {
+          return index < total_size_ &&
+                 (present_bits_[index >> 6] & (1ULL << (index & 63))) != 0;
+        }
+      const size_t ov = index - kInlineCapacity;
+      return ov < overflow_.size() && !IS_EMPTY_VARIANT(overflow_[ov]);
+    }
+
+    inline const Common::Variant& get(size_t index) const {
+      assert(index < total_size_);
+      if (index < kInlineCapacity)
+        [[likely]] {
+          if (index < total_size_ && (present_bits_[index >> 6] & (1ULL << (index & 63))) != 0) {
+            return inline_vals_[index].val;
+          }
+          return EMPTY_VARIANT;
+        }
+      const size_t ov = index - kInlineCapacity;
+      if (ov < overflow_.size()) {
+        return overflow_[ov];
+      }
+      return EMPTY_VARIANT;
+    }
+
+    inline void set(size_t index, const Common::Variant& value) {
+      assert(index < total_size_);
+      assert(!IS_EMPTY_VARIANT(value));
+      if (index < kInlineCapacity)
+        [[likely]] {
+          if (index < total_size_)
+            [[likely]] {
+              std::construct_at(&inline_vals_[index].val, value);
+              present_bits_[index >> 6] |= (1ULL << (index & 63));
+            }
+          return;
+        }
+      const size_t ov = index - kInlineCapacity;
+      if (ov < overflow_.size()) {
+        overflow_[ov] = value;
+      }
+    }
+
+    inline void remove(size_t index) {
+      assert(index < total_size_);
+      if (index < kInlineCapacity)
+        [[likely]] {
+          if (index < total_size_)
+            [[likely]] {
+              assert((present_bits_[index >> 6] & (1ULL << (index & 63))) != 0);
+              present_bits_[index >> 6] &= ~(1ULL << (index & 63));
+            }
+          return;
+        }
+      const size_t ov = index - kInlineCapacity;
+      if (ov < overflow_.size()) {
+        assert(!IS_EMPTY_VARIANT(overflow_[ov]));
+        overflow_[ov] = EMPTY_VARIANT;
+      }
+    }
+
+    inline void increase(size_t index, int64_t value) {
+      assert(index < total_size_);
+      if (index < kInlineCapacity)
+        [[likely]] {
+          if (index < total_size_)
+            [[likely]] {
+              const uint64_t bit = 1ULL << (index & 63);
+              uint64_t& word = present_bits_[index >> 6];
+              if (word & bit)
+                [[likely]] {
+                  if (IS_INT_VARIANT(inline_vals_[index].val))
+                    [[likely]] {
+                      inline_vals_[index].val = std::get<int64_t>(inline_vals_[index].val) + value;
+                    }
+                }
+              else {
+                std::construct_at(&inline_vals_[index].val, value);
+                word |= bit;
+              }
+            }
+          return;
+        }
+      const size_t ov = index - kInlineCapacity;
+      if (ov < overflow_.size()) {
+        auto& variant = overflow_[ov];
+        if (IS_INT_VARIANT(variant))
+          [[likely]] { variant = std::get<int64_t>(variant) + value; }
+        else if (IS_EMPTY_VARIANT(variant)) {
+          variant = value;
+        }
+      }
+    }
+  };
+  TxVariables default_tx_variables_;
+  size_t default_tx_literal_size_{0};
   std::unordered_map<std::string /*namespace*/, TxVariables> tx_variables_;
 
-  std::vector<std::string_view> captured_;
+  absl::InlinedVector<std::string_view, 8> captured_;
 
-  // Stores all matched variables organized by rule chain index.
-  // - Key: rule chain index (-1 for top-level rules, >=0 for chained rules)
-  // - Value: vector of all variables that matched within that specific rule
+  static constexpr uint8_t kDirtyCaptured = 1 << 0;
+  static constexpr uint8_t kDirtyMatchedVars = 1 << 1;
+  static constexpr uint8_t kDirtyMatchedOP = 1 << 2;
+  static constexpr uint8_t kDirtyMatchedVP = 1 << 3;
+  static constexpr uint8_t kDirtyRefs = 1 << 4;
+  uint8_t rule_dirty_flags_{0};
+
+  // Stores all matched variables indexed by (rule_chain_index + 1).
+  // - Index 0 for top-level rules (chain_index == -1), >=1 for chained rules.
   // Used by MATCHED_VAR, MATCHED_VARS, MATCHED_VAR_NAME, MATCHED_VARS_NAMES variables.
-  std::unordered_map<RuleChainIndexType, std::vector<MatchedVariable>> matched_variables_;
+  absl::InlinedVector<std::vector<MatchedVariable>, 2> matched_variables_;
 
-  // Stores all matched PTree nodes organized by rule chain index.
-  // - Key: rule chain index (-1 for top-level rules, >=0 for chained rules)
-  // - Value: vector of all PTree nodes that matched within that specific rule
+  // Stores all matched PTree nodes indexed by (rule_chain_index + 1).
   // Used by MATCHED_OPTREE and MATCHED_VPTREE variables.
-  std::unordered_map<RuleChainIndexType, std::vector<const Common::PropertyTree*>> matched_optrees_;
-  std::unordered_map<RuleChainIndexType, std::vector<const Common::PropertyTree*>> matched_vptrees_;
+  absl::InlinedVector<std::vector<const Common::PropertyTree*>, 2> matched_optrees_;
+  absl::InlinedVector<std::vector<const Common::PropertyTree*>, 2> matched_vptrees_;
 
   // Stores all references to property tree nodes.
   std::unordered_map<std::string, const Common::PropertyTree*> tx_references_;
@@ -739,10 +1171,11 @@ private:
   // may be removed or updated some different rules by the ctl action. So, we need to mark the rules
   // that need to be removed or updated in local.
   // The allocation memory behavior is lazy, and only the rules that need to be removed or updated
-  // will be allocated memory that is same as the engin.rules() size.
+  // will be stored in removed_rule_targets_.
+  using RemovedTargetList = absl::InlinedVector<Variable::FullName, 2>;
   std::array<std::vector<bool>, PHASE_TOTAL> rule_remove_flags_;
-  std::array<std::vector<boost::unordered_flat_set<Variable::FullName>>, PHASE_TOTAL>
-      rule_remove_targets_;
+  boost::unordered_flat_map<const Rule*, RemovedTargetList> removed_rule_targets_;
+  const RemovedTargetList* current_rule_removed_targets_{nullptr};
 
   TransformCache transform_cache_;
   std::bitset<PHASE_TOTAL> allow_phases_;
@@ -757,17 +1190,24 @@ private:
   std::optional<AuditLogConfig::AuditLogPart> audit_log_part_;
   std::optional<EngineConfig::Option> request_body_access_;
   std::optional<BodyProcessorType> request_body_processor_;
+  uint32_t body_processor_gen_{0};
   std::optional<ParseXmlIntoArgsOption> parse_xml_into_args_;
   std::optional<EngineConfig::Option> rule_engine_;
 
 private:
   mutable std::optional<std::string> unique_id_;
-  LogCallback log_callback_;
-  void* log_user_data_;
-  AdditionalCondCallback additional_cond_;
-  void* additional_cond_user_data_;
+  LogCallback log_callback_{nullptr};
+  void* log_user_data_{nullptr};
+  AdditionalCondCallback additional_cond_{nullptr};
+  void* additional_cond_user_data_{nullptr};
   std::forward_list<std::string> string_pool_;
+  size_t string_arena_used_{0};
+  char string_arena_[2048];
   std::shared_ptr<Common::PropertyStore> property_store_;
+  Common::EvaluationBudget evaluation_budget_;
+  Common::TransactionStats stats_;
+  bool is_interrupted_{false};
+  bool metrics_recorded_{false};
 };
 
 using TransactionPtr = std::unique_ptr<Transaction>;

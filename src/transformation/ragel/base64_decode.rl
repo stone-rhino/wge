@@ -36,7 +36,7 @@
   action skip {}
 
   action decode_char {
-    buffer = (buffer << 6) | base64_table[fc];
+    buffer = (buffer << 6) | base64_table[static_cast<unsigned char>(fc)];
     count++;
     if (count == 4) {
       *r++ = (buffer >> 16) & 0xFF;
@@ -116,7 +116,8 @@ static bool base64Decode(std::string_view input, std::string& result) {
   action skip {}
 
   action decode_char {
-    extra_state->buffer_ = (extra_state->buffer_ << 6) | base64_table[fc];
+    extra_state->buffer_ =
+        (extra_state->buffer_ << 6) | base64_table[static_cast<unsigned char>(fc)];
     extra_state->count_++;
     if (extra_state->count_ == 4) {
       result.reserve(result.size() + 3);
@@ -210,6 +211,10 @@ static Wge::Transformation::StreamResult base64DecodeStream(std::string_view inp
   
   %% write exec;
   // clang-format on
+
+  if (state.state_.test(static_cast<size_t>(Wge::Transformation::StreamState::State::COMPLETE))) {
+    return StreamResult::SUCCESS;
+  }
 
   if (end_stream) {
     if (extra_state->count_ == 2) {

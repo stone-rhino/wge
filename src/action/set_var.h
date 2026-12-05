@@ -69,9 +69,9 @@ public:
 private:
   std::string namespace_;
   std::string key_;
-  size_t index_;
-  const Common::Variant value_;
-  const std::string value_buffer_;
+  size_t index_{0};
+  Common::Variant value_;
+  std::string value_buffer_;
   EvaluateType type_;
   const std::unique_ptr<Macro::MacroBase> key_macro_;
   const std::unique_ptr<Macro::MacroBase> value_macro_;

@@ -28,34 +28,35 @@ namespace Variable {
 class RequestCookiesBase : public CollectionBase {
 public:
   RequestCookiesBase(std::string&& sub_name, bool is_not, bool is_counter,
-                     std::string_view curr_rule_file_path)
-      : CollectionBase(std::move(sub_name), is_not, is_counter, curr_rule_file_path) {}
+                     std::string_view curr_rule_file_path, bool is_names = false)
+      : CollectionBase(std::move(sub_name), is_not, is_counter, curr_rule_file_path),
+        is_names_(is_names) {}
 
   RequestCookiesBase(std::unique_ptr<Macro::VariableMacro>&& sub_name_macro, bool is_not,
-                     bool is_counter, std::string_view curr_rule_file_path)
-      : CollectionBase(std::move(sub_name_macro), is_not, is_counter, curr_rule_file_path) {}
+                     bool is_counter, std::string_view curr_rule_file_path, bool is_names = false)
+      : CollectionBase(std::move(sub_name_macro), is_not, is_counter, curr_rule_file_path),
+        is_names_(is_names) {}
 
 protected:
-  virtual void addResultItem(Common::EvaluateResults& result, std::string_view key,
-                             std::string_view value) const = 0;
+  inline void addResultItem(Common::EvaluateResults& result, std::string_view key,
+                            std::string_view value) const {
+    result.emplace_back(is_names_ ? key : value, key);
+  }
 
 protected:
   void evaluateCollectionCounter(Transaction& t, Common::EvaluateResults& result) const override {
-    const std::unordered_multimap<std::string_view, std::string_view>& cookies = t.getCookies();
-
-    result.emplace_back(static_cast<int64_t>(cookies.size()));
+    result.emplace_back(static_cast<int64_t>(t.getCookiesList().size()));
   }
 
   void evaluateSpecifyCounter(Transaction& t, Common::EvaluateResults& result) const override {
     int64_t count = 0;
-    const std::unordered_multimap<std::string_view, std::string_view>& cookies = t.getCookies();
     switch (subNameType()) {
-      [[likely]] case SubNameType::Literal : { count += cookies.count(sub_name_); }
+      [[likely]] case SubNameType::Literal : { count += t.getCookies().count(sub_name_); }
       break;
     case SubNameType::Regex:
     case SubNameType::RegexFile: {
       auto main_name = mainName();
-      for (auto& elem : cookies) {
+      for (const auto& elem : t.getCookiesList()) {
         if (!hasExceptVariable(t, main_name, elem.first))
           [[likely]] {
             if (match(elem.first)) {
@@ -65,6 +66,7 @@ protected:
       }
     } break;
     case SubNameType::Macro: {
+      const auto& cookies = t.getCookies();
       Common::EvaluateResults macro_result;
       evaluateMacro(t, macro_result);
       for (auto& r : macro_result) {
@@ -83,19 +85,29 @@ protected:
   }
 
   void evaluateCollection(Transaction& t, Common::EvaluateResults& result) const override {
-    const std::unordered_multimap<std::string_view, std::string_view>& cookies = t.getCookies();
+    const auto& cookies = t.getCookiesList();
+    if (cookies.empty()) {
+      return;
+    }
+    result.reserve(result.size() + cookies.size());
+    if (!hasAnyExcept(t))
+      [[likely]] {
+        for (const auto& elem : cookies) {
+          addResultItem(result, elem.first, elem.second);
+        }
+        return;
+      }
     auto main_name = mainName();
-
-    for (auto& elem : cookies) {
+    for (const auto& elem : cookies) {
       if (!hasExceptVariable(t, main_name, elem.first))
         [[likely]] { addResultItem(result, elem.first, elem.second); }
     }
   }
 
   void evaluateSpecify(Transaction& t, Common::EvaluateResults& result) const override {
-    const std::unordered_multimap<std::string_view, std::string_view>& cookies = t.getCookies();
     switch (subNameType()) {
       [[likely]] case SubNameType::Literal : {
+        const auto& cookies = t.getCookies();
         auto range = cookies.equal_range(sub_name_);
         for (auto it = range.first; it != range.second; ++it) {
           addResultItem(result, it->first, it->second);
@@ -105,7 +117,7 @@ protected:
     case SubNameType::Regex:
     case SubNameType::RegexFile: {
       auto main_name = mainName();
-      for (auto& elem : cookies) {
+      for (const auto& elem : t.getCookiesList()) {
         if (!hasExceptVariable(t, main_name, elem.first))
           [[likely]] {
             if (match(elem.first)) {
@@ -115,6 +127,7 @@ protected:
       }
     } break;
     case SubNameType::Macro: {
+      const auto& cookies = t.getCookies();
       Common::EvaluateResults macro_result;
       evaluateMacro(t, macro_result);
       for (auto& r : macro_result) {
@@ -132,6 +145,8 @@ protected:
       break;
     }
   }
+private:
+  bool is_names_{false};
 };
 
 class RequestCookies final : public RequestCookiesBase {
@@ -140,17 +155,12 @@ class RequestCookies final : public RequestCookiesBase {
 public:
   RequestCookies(std::string&& sub_name, bool is_not, bool is_counter,
                  std::string_view curr_rule_file_path)
-      : RequestCookiesBase(std::move(sub_name), is_not, is_counter, curr_rule_file_path) {}
+      : RequestCookiesBase(std::move(sub_name), is_not, is_counter, curr_rule_file_path, false) {}
 
   RequestCookies(std::unique_ptr<Macro::VariableMacro>&& sub_name_macro, bool is_not,
                  bool is_counter, std::string_view curr_rule_file_path)
-      : RequestCookiesBase(std::move(sub_name_macro), is_not, is_counter, curr_rule_file_path) {}
-
-protected:
-  void addResultItem(Common::EvaluateResults& result, std::string_view key,
-                     std::string_view value) const override {
-    result.emplace_back(value, key);
-  }
+      : RequestCookiesBase(std::move(sub_name_macro), is_not, is_counter, curr_rule_file_path,
+                           false) {}
 };
 } // namespace Variable
 } // namespace Wge

@@ -20,6 +20,7 @@
  */
 #pragma once
 
+#include <atomic>
 #include <mutex>
 #include <string_view>
 
@@ -45,8 +46,22 @@ public:
    * times).
    */
   Scratch(const Scratch& scratch) {
-    ::hs_clone_scratch(scratch.block_scratch_, &block_scratch_);
-    ::hs_clone_scratch(scratch.stream_scratch_, &stream_scratch_);
+    {
+      std::lock_guard<std::mutex> locker(scratch.block_scratch_mutex_);
+      if (scratch.block_scratch_) {
+        ::hs_clone_scratch(scratch.block_scratch_, &block_scratch_);
+      }
+      block_version_.store(scratch.block_version_.load(std::memory_order_relaxed),
+                           std::memory_order_relaxed);
+    }
+    {
+      std::lock_guard<std::mutex> locker(scratch.stream_scratch_mutex_);
+      if (scratch.stream_scratch_) {
+        ::hs_clone_scratch(scratch.stream_scratch_, &stream_scratch_);
+      }
+      stream_version_.store(scratch.stream_version_.load(std::memory_order_relaxed),
+                            std::memory_order_relaxed);
+    }
   }
 
 public:
@@ -59,6 +74,7 @@ public:
   void addBlock(const hs_database_t* block_db) {
     std::lock_guard<std::mutex> locker(block_scratch_mutex_);
     ::hs_alloc_scratch(block_db, &block_scratch_);
+    block_version_.fetch_add(1, std::memory_order_release);
   }
 
   /**
@@ -70,6 +86,52 @@ public:
   void addStream(const hs_database_t* stream_db) {
     std::lock_guard<std::mutex> locker(stream_scratch_mutex_);
     ::hs_alloc_scratch(stream_db, &stream_scratch_);
+    stream_version_.fetch_add(1, std::memory_order_release);
+  }
+
+  uint64_t blockVersion() const { return block_version_.load(std::memory_order_acquire); }
+  uint64_t streamVersion() const { return stream_version_.load(std::memory_order_acquire); }
+  uint64_t localBlockVersion() const { return block_version_.load(std::memory_order_relaxed); }
+  uint64_t localStreamVersion() const { return stream_version_.load(std::memory_order_relaxed); }
+
+  /**
+   * Re-clone block scratch space from the main scratch when new databases have been compiled.
+   */
+  void syncBlockFrom(const Scratch& main_scratch) {
+    hs_scratch_t* new_scratch = nullptr;
+    uint64_t new_version = 0;
+    {
+      std::lock_guard<std::mutex> locker(main_scratch.block_scratch_mutex_);
+      new_version = main_scratch.block_version_.load(std::memory_order_relaxed);
+      if (main_scratch.block_scratch_) {
+        ::hs_clone_scratch(main_scratch.block_scratch_, &new_scratch);
+      }
+    }
+    if (block_scratch_) {
+      ::hs_free_scratch(block_scratch_);
+    }
+    block_scratch_ = new_scratch;
+    block_version_.store(new_version, std::memory_order_relaxed);
+  }
+
+  /**
+   * Re-clone stream scratch space from the main scratch when new databases have been compiled.
+   */
+  void syncStreamFrom(const Scratch& main_scratch) {
+    hs_scratch_t* new_scratch = nullptr;
+    uint64_t new_version = 0;
+    {
+      std::lock_guard<std::mutex> locker(main_scratch.stream_scratch_mutex_);
+      new_version = main_scratch.stream_version_.load(std::memory_order_relaxed);
+      if (main_scratch.stream_scratch_) {
+        ::hs_clone_scratch(main_scratch.stream_scratch_, &new_scratch);
+      }
+    }
+    if (stream_scratch_) {
+      ::hs_free_scratch(stream_scratch_);
+    }
+    stream_scratch_ = new_scratch;
+    stream_version_.store(new_version, std::memory_order_relaxed);
   }
 
   /**
@@ -80,12 +142,14 @@ public:
       std::lock_guard<std::mutex> locker(block_scratch_mutex_);
       if (block_scratch_) {
         ::hs_free_scratch(block_scratch_);
+        block_scratch_ = nullptr;
       }
     }
     {
       std::lock_guard<std::mutex> locker(stream_scratch_mutex_);
       if (stream_scratch_) {
         ::hs_free_scratch(stream_scratch_);
+        stream_scratch_ = nullptr;
       }
     }
   }
@@ -111,13 +175,15 @@ public:
   std::string_view curr_match_data_;
 
   MatchCallback match_cb_{nullptr};
-  void* match_cb_user_data_;
+  void* match_cb_user_data_{nullptr};
   PcreRemoveDuplicateCallbak pcre_remove_duplicate_cb_{nullptr};
-  void* pcre_remove_duplicate_cb_user_data_;
+  void* pcre_remove_duplicate_cb_user_data_{nullptr};
 
 private:
-  std::mutex block_scratch_mutex_;
-  std::mutex stream_scratch_mutex_;
+  mutable std::mutex block_scratch_mutex_;
+  mutable std::mutex stream_scratch_mutex_;
+  std::atomic<uint64_t> block_version_{0};
+  std::atomic<uint64_t> stream_version_{0};
 };
 } // namespace Hyperscan
 } // namespace Common

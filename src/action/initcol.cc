@@ -36,9 +36,11 @@ void InitCol::evaluate(Transaction& t) const {
   if (value_macro_) {
     Common::EvaluateResults result;
     value_macro_->evaluate(t, result);
-    std::string_view value = std::get<std::string_view>(result.front().variant_);
-    t.getEngine().storage().initCollection(type_, value);
-    t.setPersistentStorageKey(type_, value_macro_.get());
+    if (!result.empty() && IS_STRING_VIEW_VARIANT(result.front().variant_)) {
+      std::string_view value = std::get<std::string_view>(result.front().variant_);
+      t.getEngine().storage().initCollection(type_, value);
+      t.setPersistentStorageKey(type_, value_macro_.get());
+    }
   } else {
     t.getEngine().storage().initCollection(type_, value_);
     t.setPersistentStorageKey(type_, value_);

@@ -49,6 +49,9 @@ public:
                             const std::any& /*currentResult*/) override {
     return should_visit_next_child_;
   }
+  bool shouldVisitNextChildState() const { return should_visit_next_child_; }
+  void resetVisitState() { should_visit_next_child_ = true; }
+  void restoreVisitState(bool state) { should_visit_next_child_ = state; }
 
 public:
   std::any visitInclude(Antlr4Gen::SecLangParser::IncludeContext* ctx) override;
@@ -550,6 +553,8 @@ public:
   // Extension operators
 public:
   std::any visitOp_xor(Antlr4Gen::SecLangParser::Op_xorContext* ctx) override;
+  std::any
+  visitOp_semantic_score(Antlr4Gen::SecLangParser::Op_semantic_scoreContext* ctx) override;
 
   // Action Group: Meta-data
 public:
@@ -728,6 +733,9 @@ public:
 
   std::any visitAction_non_disruptive_t_trim(
       Antlr4Gen::SecLangParser::Action_non_disruptive_t_trimContext* ctx) override;
+
+  std::any visitAction_non_disruptive_t_auto_decode(
+      Antlr4Gen::SecLangParser::Action_non_disruptive_t_auto_decodeContext* ctx) override;
 
   std::any visitAction_non_disruptive_ctl_audit_engine(
       Antlr4Gen::SecLangParser::Action_non_disruptive_ctl_audit_engineContext* ctx) override;
@@ -968,7 +976,7 @@ private:
 
       std::string letera_value;
       if (variable->subName().empty()) {
-        letera_value = std::format("%{{}}", variable->mainName());
+        letera_value = std::format("%{{{}}}", variable->mainName());
       } else {
         letera_value = std::format("%{{{}.{}}}", variable->mainName(), variable->subName());
       }
@@ -1063,7 +1071,7 @@ private:
 
       std::string letera_value;
       if (variable->subName().empty()) {
-        letera_value = std::format("%{{}}", variable->mainName());
+        letera_value = std::format("%{{{}}}", variable->mainName());
       } else {
         letera_value = std::format("%{{{}.{}}}", variable->mainName(), variable->subName());
       }
@@ -1125,7 +1133,7 @@ private:
 
       std::string letera_value;
       if (variable->subName().empty()) {
-        letera_value = std::format("%{{}}", variable->mainName());
+        letera_value = std::format("%{{{}}}", variable->mainName());
       } else {
         if (variable->subName().starts_with("../")) {
           letera_value = std::format("%{{{}{}}}", variable->mainName(), variable->subName());
@@ -1187,7 +1195,7 @@ private:
 
       std::string letera_value;
       if (variable->subName().empty()) {
-        letera_value = std::format("%{{}}", variable->mainName());
+        letera_value = std::format("%{{{}}}", variable->mainName());
       } else {
         if (variable->subName().starts_with("../")) {
           letera_value = std::format("%{{{}{}}}", variable->mainName(), variable->subName());
@@ -1300,7 +1308,6 @@ private:
      */
     CurrentRule(Parser* parser, uint64_t existed_rule_id) : parser_(parser) {
       existed_rule_ = parser->findRuleById(existed_rule_id);
-      assert(existed_rule_);
     }
 
     /**
@@ -1384,6 +1391,7 @@ private:
   Rule* last_rule_{nullptr};
   bool chain_{false};
   bool should_visit_next_child_{true};
+  size_t fragment_depth_{0};
   std::unordered_map<std::string, std::string> alias_;
   std::unordered_map<std::string, std::string> reference_;
   std::unordered_map<std::string, std::string> fragment_rule_text_;

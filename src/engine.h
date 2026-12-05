@@ -20,6 +20,7 @@
  */
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <expected>
 #include <memory>
@@ -27,8 +28,10 @@
 #include <unordered_map>
 #include <vector>
 
+#include "common/engine_metrics.h"
 #include "common/log.h"
 #include "common/property_store.h"
+#include "common/regex_prefilter.h"
 #include "persistent_storage/storage.h"
 #include "rule.h"
 #include "transaction.h"
@@ -170,8 +173,221 @@ public:
    */
   PersistentStorage::Storage& storage() const { return storage_; }
 
+  /**
+   * Configure per-transaction CPU step / wall-clock evaluation budget guardrail.
+   */
+  void setEvaluationBudget(const Common::EvaluationBudgetConfig& config) {
+    evaluation_budget_config_ = config;
+    has_evaluation_budget_override_ = true;
+  }
+
+  const Common::EvaluationBudgetConfig& evaluationBudget() const {
+    return has_evaluation_budget_override_ ? evaluation_budget_config_
+                                           : config().evaluation_budget_;
+  }
+
+  Common::EvaluationBudgetMetrics& evaluationBudgetMetrics() const { return budget_metrics_; }
+
+  Common::EngineMetrics& metrics() const { return metrics_; }
+  void setMetricsEnabled(bool enabled) noexcept {
+    metrics_enabled_.store(enabled, std::memory_order_relaxed);
+  }
+  bool metricsEnabled() const noexcept { return metrics_enabled_.load(std::memory_order_relaxed); }
+
+  /**
+   * Zero-startup-cost, sound per-phase rule gate built during Engine::init().
+   * Combines O(1) empty-bucket fast skipping with lazy per-bucket ByteMask256 union gating using
+   * exact abstract interpretation of CRS transform chains (zero eager transforms, zero Hyperscan
+   * compile overhead). Read-only during transaction evaluation.
+   */
+  struct PhaseRuleGate {
+    enum TargetBucket : uint8_t {
+      kBucketArgsGet = 0,
+      kBucketArgsPost,
+      kBucketArgsGetNames,
+      kBucketArgsPostNames,
+      kBucketRequestCookies,
+      kBucketRequestCookiesNames,
+      kBucketRequestHeaders,
+      kBucketRequestHeadersNames,
+      kBucketRequestFilename,
+      kBucketRequestBasename,
+      kBucketRequestUri,
+      kBucketRequestUriRaw,
+      kBucketQueryString,
+      kBucketRequestLine,
+      kBucketRequestMethod,
+      kBucketRequestProtocol,
+      kBucketRequestBody,
+      kBucketXml,
+      kBucketFiles,
+      kBucketFilesNames,
+      kBucketMultipartPartHeaders,
+      kBucketResponseHeaders,
+      kBucketResponseHeadersNames,
+      kBucketResponseBody,
+      kBucketResponseStatus,
+      kBucketResponseProtocol,
+      kBucketCount
+    };
+
+    static constexpr uint32_t kEmptyableBucketMask =
+        (1U << kBucketArgsGet) | (1U << kBucketArgsPost) | (1U << kBucketArgsGetNames) |
+        (1U << kBucketArgsPostNames) | (1U << kBucketRequestCookies) |
+        (1U << kBucketRequestCookiesNames) | (1U << kBucketRequestHeaders) |
+        (1U << kBucketRequestHeadersNames) | (1U << kBucketRequestBody) | (1U << kBucketXml) |
+        (1U << kBucketFiles) | (1U << kBucketFilesNames) | (1U << kBucketMultipartPartHeaders) |
+        (1U << kBucketResponseHeaders) | (1U << kBucketResponseHeadersNames) |
+        (1U << kBucketResponseBody);
+
+    static constexpr uint32_t kBodyProcessorDependentBuckets =
+        (1U << kBucketArgsPost) | (1U << kBucketArgsPostNames) | (1U << kBucketXml) |
+        (1U << kBucketFiles) | (1U << kBucketFilesNames) | (1U << kBucketMultipartPartHeaders);
+
+    static constexpr uint8_t kTfFoldLower = 1 << 0;
+    static constexpr uint8_t kTfAddSpaceOnPlus = 1 << 1;
+    static constexpr uint8_t kTfAddSpaceOnWs = 1 << 2;
+    static constexpr uint8_t kTfAddSpaceOnCmdLine = 1 << 3;
+    static constexpr uint8_t kTfAddSpaceOnComment = 1 << 4;
+    static constexpr uint8_t kTfAddSlashOnBackslash = 1 << 5;
+    static constexpr uint8_t kTfAddSpaceOnNull = 1 << 6;
+    static constexpr uint8_t kTfHasBailout = 1 << 7;
+
+    enum class RuleGateMode : uint8_t {
+      None = 0,
+      EmptyOnly = 1,
+      ByteMask = 2,
+      TxIntFast = 3,
+      TxStrFast = 4,
+    };
+
+    enum class TxCmpOp : uint8_t {
+      Eq = 0,
+      Lt = 1,
+      Le = 2,
+      Gt = 3,
+      Ge = 4,
+    };
+
+    struct TxIntFastInfo {
+      uint32_t tx_index_{0};
+      int64_t rhs_{0};
+      TxCmpOp op_{TxCmpOp::Eq};
+      bool is_not_{false};
+    };
+
+    struct TxStrFastInfo {
+      uint32_t tx_index_{0};
+      std::string rhs_;
+      bool is_not_{false};
+    };
+
+    struct RuleGateInfo {
+      uint32_t target_mask_{0};
+      uint16_t min_len_{0};
+      uint16_t mask_offset_{0};
+      uint8_t mode_{0};
+      uint8_t mask_count_{0};
+      uint8_t transform_flags_{0};
+      uint8_t bailout_idx_{0};
+      int8_t single_header_idx_{-1};
+      uint8_t is_resp_header_{0};
+      uint16_t reserved_{0};
+    };
+    static_assert(sizeof(RuleGateInfo) == 16);
+
+    static constexpr size_t kMaxSingleHeaders = 32;
+    static constexpr size_t kSingleHeaderHashSize = 64;
+
+    bool enabled_{false};
+    std::vector<RuleGateInfo> rule_infos_;
+    std::vector<Common::ByteMask256> req_masks_;
+    std::vector<Common::ByteMask256> bailout_masks_;
+    std::vector<TxIntFastInfo> tx_int_gates_;
+    std::vector<TxStrFastInfo> tx_str_gates_;
+    std::vector<std::string> single_req_headers_;
+    std::vector<std::string> single_resp_headers_;
+    std::array<int8_t, kSingleHeaderHashSize> req_hdr_hash_{};
+    std::array<int8_t, kSingleHeaderHashSize> resp_hdr_hash_{};
+
+    PhaseRuleGate() {
+      req_hdr_hash_.fill(-1);
+      resp_hdr_hash_.fill(-1);
+    }
+
+    static inline uint32_t hashHeaderNameLower(std::string_view name) {
+      uint32_t h = 2166136261U;
+      for (unsigned char c : name) {
+        if (c >= 'A' && c <= 'Z') {
+          c = static_cast<unsigned char>(c + ('a' - 'A'));
+        }
+        h ^= c;
+        h *= 16777619U;
+      }
+      return h;
+    }
+
+    static inline bool equalsHeaderNameLower(std::string_view raw, std::string_view lower_target) {
+      if (raw.size() != lower_target.size()) {
+        return false;
+      }
+      for (size_t i = 0; i < raw.size(); ++i) {
+        unsigned char c = static_cast<unsigned char>(raw[i]);
+        if (c >= 'A' && c <= 'Z') {
+          c = static_cast<unsigned char>(c + ('a' - 'A'));
+        }
+        if (c != static_cast<unsigned char>(lower_target[i])) {
+          return false;
+        }
+      }
+      return true;
+    }
+
+    inline int8_t lookupSingleHeader(std::string_view raw_name, bool is_resp) const {
+      const auto& names = is_resp ? single_resp_headers_ : single_req_headers_;
+      if (names.empty()) {
+        return -1;
+      }
+      const auto& table = is_resp ? resp_hdr_hash_ : req_hdr_hash_;
+      size_t slot = hashHeaderNameLower(raw_name) & (kSingleHeaderHashSize - 1);
+      for (size_t probe = 0; probe < kSingleHeaderHashSize; ++probe) {
+        const int8_t idx = table[slot];
+        if (idx < 0) {
+          return -1;
+        }
+        if (equalsHeaderNameLower(raw_name, names[static_cast<size_t>(idx)])) {
+          return idx;
+        }
+        slot = (slot + 1) & (kSingleHeaderHashSize - 1);
+      }
+      return -1;
+    }
+
+    void clear() {
+      enabled_ = false;
+      rule_infos_.clear();
+      req_masks_.clear();
+      bailout_masks_.clear();
+      tx_int_gates_.clear();
+      tx_str_gates_.clear();
+      single_req_headers_.clear();
+      single_resp_headers_.clear();
+      req_hdr_hash_.fill(-1);
+      resp_hdr_hash_.fill(-1);
+    }
+  };
+
+  const PhaseRuleGate& phaseGate(RulePhaseType phase) const {
+    assert(phase >= 1 && phase <= PHASE_TOTAL);
+    return phase_gates_[phase - 1];
+  }
+
+  size_t defaultTxVariableSize() const { return default_tx_var_size_; }
+  bool hasExtraTxNamespaces() const { return has_extra_tx_namespaces_; }
+
 private:
   void initRules();
+  void initPhaseGate(RulePhaseType phase);
 
 private:
   // Is the engine initialized
@@ -181,7 +397,17 @@ private:
   std::unique_ptr<Antlr4::Parser> parser_;
 
   mutable PersistentStorage::Storage storage_;
+  mutable Common::EvaluationBudgetMetrics budget_metrics_;
+  mutable Common::EngineMetrics metrics_;
+  std::atomic<bool> metrics_enabled_{false};
+  Common::EvaluationBudgetConfig evaluation_budget_config_;
+  bool has_evaluation_budget_override_{false};
 
+  std::atomic<bool> has_property_store_{false};
   std::atomic<std::shared_ptr<Common::PropertyStore>> property_store_;
+
+  size_t default_tx_var_size_{0};
+  bool has_extra_tx_namespaces_{false};
+  std::array<PhaseRuleGate, PHASE_TOTAL> phase_gates_;
 };
 } // namespace Wge

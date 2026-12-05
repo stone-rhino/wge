@@ -20,7 +20,9 @@
  */
 #pragma once
 
+#include <atomic>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -30,6 +32,8 @@
 
 #include "pattern.h"
 #include "scratch_pool.h"
+
+#include "../regex_prefilter.h"
 
 namespace Wge {
 namespace Common {
@@ -56,10 +60,16 @@ public:
   void matchGlobal(const Pattern* pattern, std::string_view subject,
                    std::vector<std::pair<size_t, size_t>>& result) const;
   void setMatchLimit(size_t match_limit);
+  inline const RegexPrefilter& prefilter() const { return prefilter_; }
+  inline bool hasPrefilter() const { return prefilter_.hasPrefilter(); }
+  inline bool needsByteMask() const { return prefilter_.needsByteMask(); }
+  inline size_t minLen() const { return prefilter_.minLen(); }
 
 private:
   std::unique_ptr<Pattern> pattern_;
-  void* match_context_{nullptr};
+  RegexPrefilter prefilter_;
+  std::atomic<void*> match_context_{nullptr};
+  std::mutex match_context_mutex_;
   const PatternList* pattern_list_{nullptr};
 
   // The scratch pool and per thread scratch space for pcre.

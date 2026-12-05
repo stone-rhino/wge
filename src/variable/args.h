@@ -32,16 +32,20 @@ namespace Variable {
 class ArgsBase : public CollectionBase {
 public:
   ArgsBase(std::string&& sub_name, bool is_not, bool is_counter,
-           std::string_view curr_rule_file_path)
-      : CollectionBase(std::move(sub_name), is_not, is_counter, curr_rule_file_path) {}
+           std::string_view curr_rule_file_path, bool is_names = false)
+      : CollectionBase(std::move(sub_name), is_not, is_counter, curr_rule_file_path),
+        is_names_(is_names) {}
 
   ArgsBase(std::unique_ptr<Macro::VariableMacro>&& sub_name_macro, bool is_not, bool is_counter,
-           std::string_view curr_rule_file_path)
-      : CollectionBase(std::move(sub_name_macro), is_not, is_counter, curr_rule_file_path) {}
+           std::string_view curr_rule_file_path, bool is_names = false)
+      : CollectionBase(std::move(sub_name_macro), is_not, is_counter, curr_rule_file_path),
+        is_names_(is_names) {}
 
 protected:
-  virtual void addResultItem(Common::EvaluateResults& result, std::string_view key,
-                             std::string_view value) const = 0;
+  inline void addResultItem(Common::EvaluateResults& result, std::string_view key,
+                            std::string_view value) const {
+    result.emplace_back(is_names_ ? key : value, key);
+  }
 
 protected:
   void evaluateCollectionCounter(Transaction& t, Common::EvaluateResults& result) const override {
@@ -110,13 +114,29 @@ protected:
   void evaluateCollection(Transaction& t, Common::EvaluateResults& result) const override {
     auto& line_query_params = t.getRequestLineInfo().query_params_.getLinked();
     auto& body_query_params = getBodyQueryParams(t);
-    auto main_name = mainName();
+    const size_t total = line_query_params.size() + body_query_params.size();
+    if (total == 0) {
+      return;
+    }
 
-    for (auto& elem : line_query_params) {
+    result.reserve(result.size() + total);
+    if (!hasAnyExcept(t))
+      [[likely]] {
+        for (const auto& elem : line_query_params) {
+          addResultItem(result, elem.first, elem.second);
+        }
+        for (const auto& elem : body_query_params) {
+          addResultItem(result, elem.first, elem.second);
+        }
+        return;
+      }
+
+    auto main_name = mainName();
+    for (const auto& elem : line_query_params) {
       if (!hasExceptVariable(t, main_name, elem.first))
         [[likely]] { addResultItem(result, elem.first, elem.second); }
     }
-    for (auto& elem : body_query_params) {
+    for (const auto& elem : body_query_params) {
       if (!hasExceptVariable(t, main_name, elem.first))
         [[likely]] { addResultItem(result, elem.first, elem.second); }
     }
@@ -215,6 +235,9 @@ private:
       return t.getBodyQueryParam().get();
     }
   }
+
+private:
+  bool is_names_{false};
 };
 
 class Args final : public ArgsBase {
@@ -222,17 +245,11 @@ class Args final : public ArgsBase {
 
 public:
   Args(std::string&& sub_name, bool is_not, bool is_counter, std::string_view curr_rule_file_path)
-      : ArgsBase(std::move(sub_name), is_not, is_counter, curr_rule_file_path) {}
+      : ArgsBase(std::move(sub_name), is_not, is_counter, curr_rule_file_path, false) {}
 
   Args(std::unique_ptr<Macro::VariableMacro>&& sub_name_macro, bool is_not, bool is_counter,
        std::string_view curr_rule_file_path)
-      : ArgsBase(std::move(sub_name_macro), is_not, is_counter, curr_rule_file_path) {}
-
-protected:
-  void addResultItem(Common::EvaluateResults& result, std::string_view key,
-                     std::string_view value) const override {
-    result.emplace_back(value, key);
-  }
+      : ArgsBase(std::move(sub_name_macro), is_not, is_counter, curr_rule_file_path, false) {}
 };
 } // namespace Variable
 } // namespace Wge

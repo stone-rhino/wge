@@ -113,6 +113,9 @@
         is_hex = false;
         entity_value = std::string(ts + 2, te - ts - 2);
         emitNumericEntity(&r, entity_value, is_hex);
+      } else {
+        memcpy(r, ts, te - ts);
+        r += te - ts;
       }
     };
     '&#' [xX] '0'* [0-9a-fA-F]{1,6} => {
@@ -120,6 +123,9 @@
         is_hex = true;
         entity_value = std::string(ts + 3, te - ts - 3);
         emitNumericEntity(&r, entity_value, is_hex);
+      } else {
+        memcpy(r, ts, te - ts);
+        r += te - ts;
       }
     };
     any => { *r++ = fc; };
@@ -150,6 +156,9 @@ static void emitNumericEntity(char** r, const std::string& entity_value, bool is
 
 static bool htmlEntityDecode(std::string_view input, std::string& result) {
   result.clear();
+  if (input.empty() || ::memchr(input.data(), '&', input.size()) == nullptr) {
+    return false;
+  }
   char* r = nullptr;
 
   const char* p = input.data();
@@ -215,7 +224,7 @@ static bool htmlEntityDecode(std::string_view input, std::string& result) {
       HTML_ENTITY_DECODE_LOG(std::format("Found numeric entity with hexadecimal prefix: {}", hex_prefix));
       fgoto skip_prefix_zero_h;
     };
-    '&#' [1-9] [0-9]{1,6} [^0-9a-fA-F] => {
+    '&#' [1-9] [0-9]{0,6} [^0-9a-fA-F] => {
       bool is_hex = false;
       std::string entity_value(ts + 2, te - ts - 3);
       HTML_ENTITY_DECODE_LOG(std::format("Decoded numeric entity: &#{};", entity_value));
@@ -224,7 +233,7 @@ static bool htmlEntityDecode(std::string_view input, std::string& result) {
         fhold;
       }
     };
-    '&#' [xX] [1-9a-fA-F] [0-9a-fA-F]{1,5} [^0-9a-fA-F] => {
+    '&#' [xX] [1-9a-fA-F] [0-9a-fA-F]{0,5} [^0-9a-fA-F] => {
       bool is_hex = true;
       std::string entity_value(ts + 3, te - ts - 4);
       HTML_ENTITY_DECODE_LOG(std::format("Decoded numeric entity: &#x{};", entity_value));
@@ -234,7 +243,7 @@ static bool htmlEntityDecode(std::string_view input, std::string& result) {
       }
 
     };
-    '&#' [1-9] [0-9]{1,6} => {
+    '&#' [1-9] [0-9]{0,6} => {
       if( te == eof ) {
         bool is_hex = false;
         std::string entity_value(ts + 2, te - ts - 2);
@@ -245,7 +254,7 @@ static bool htmlEntityDecode(std::string_view input, std::string& result) {
         result.append(ts, te - ts);
       }
     };
-    '&#' [xX] [1-9a-fA-F] [0-9a-fA-F]{1,5} => {
+    '&#' [xX] [1-9a-fA-F] [0-9a-fA-F]{0,5} => {
       if( te == eof ) {
         bool is_hex = true;
         std::string entity_value(ts + 3, te - ts - 3);
@@ -326,7 +335,7 @@ static bool htmlEntityDecode(std::string_view input, std::string& result) {
   number_entity_h := |*
     [0-9a-fA-F]{1,6} [^0-9a-fA-F] => {
       bool is_hex = true;
-      std::string entity_value(ts, te - ts);
+      std::string entity_value(ts, te - ts - 1);
       HTML_ENTITY_DECODE_LOG(std::format("Decoded hexadecimal numeric entity: {}", entity_value));
       emitNumericEntity(result, entity_value, is_hex);
       if(fc != ';') {

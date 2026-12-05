@@ -1,5 +1,5 @@
 /**
- * Copyright (c) 2024-2025 Stone Rhino and contributors.
+ * Copyright (c) 2024-2026 Stone Rhino and contributors.
  *
  * MIT License (http://opensource.org/licenses/MIT)
  *
@@ -20,6 +20,7 @@
  */
 #pragma once
 
+#include <cstddef>
 #include <forward_list>
 #include <string>
 #include <string_view>
@@ -30,7 +31,12 @@ namespace Common {
 namespace Ragel {
 class Xml {
 public:
-  void init(std::string_view xml_str, std::forward_list<std::string>& html_decode_buffer);
+  void init(std::string_view xml_str, std::forward_list<std::string>& html_decode_buffer,
+            size_t max_depth = 0);
+
+  void setMaxDepth(size_t max_depth) noexcept { max_depth_ = max_depth; }
+  [[nodiscard]] size_t maxDepth() const noexcept { return max_depth_; }
+  [[nodiscard]] bool isDepthLimitExceeded() const noexcept { return depth_limit_exceeded_; }
 
 public:
   const std::vector<std::pair<std::string_view, std::string_view>>& getAttributes() const {
@@ -45,12 +51,15 @@ public:
     attributes_.clear();
     tags_.clear();
     tag_values_str_.clear();
+    depth_limit_exceeded_ = false;
   }
 
 private:
   std::vector<std::pair<std::string_view, std::string_view>> attributes_;
   std::vector<std::pair<std::string_view, std::string_view>> tags_;
   std::string tag_values_str_;
+  size_t max_depth_{0};
+  bool depth_limit_exceeded_{false};
 };
 } // namespace Ragel
 } // namespace Common

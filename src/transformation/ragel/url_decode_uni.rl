@@ -20,12 +20,22 @@
  */
 #pragma once
 
+#include <cstring>
 #include <string>
 #include <string_view>
 #include <unordered_map>
 
-#include "hex_decode.h"
 #include "src/transformation/stream_util.h"
+
+static inline unsigned char urlDecodeUniHexNibble(char c) {
+  if (c >= '0' && c <= '9') {
+    return static_cast<unsigned char>(c - '0');
+  }
+  if (c >= 'a' && c <= 'f') {
+    return static_cast<unsigned char>(10 + (c - 'a'));
+  }
+  return static_cast<unsigned char>(10 + (c - 'A'));
+}
 
 // clang-format off
 %%{
@@ -46,36 +56,28 @@
   }
 
   action decode_hex {
-    std::string decode;
-    if(hexDecode({ts + 1, 2},decode) && !decode.empty()){
-      *r++ = decode.front();
-    }
+    *r++ = static_cast<char>((urlDecodeUniHexNibble(ts[1]) << 4) | urlDecodeUniHexNibble(ts[2]));
   }
 
   action decode_unicode {
-    std::string decode;
-    if(hexDecode({ts + 2, 4},decode) && decode.size() == 2){
-      unsigned short value = static_cast<unsigned char>(decode[0]) << 8 | static_cast<unsigned char>(decode[1]);
-      
-      // Find the corresponding character in the unicode map
-      // TODO(zhouyu 2025-05-21): The current implementation only supports 20127 codepage, 
-      // it's ingnore the configuration that specifyed by SecUnicodeMapFile directive.
-      // Please support other unicode maps in the future.
-      auto it = unicode_map_20127.find(value);
-      if(it != unicode_map_20127.end()) {
-        value = it->second;
-      }else {
-        // If not found, use lower 8 bits of the value
-        value &= 0xff;
-
-        // Then convert the full-width character to half-width
-        // This step is not necessary, because the unicode_map_20127 already contains the conversion. 
-        // TODO(zhouyu 2025-05-27): Convert the full-width character to half-width. If 
-        // adding new unicode maps, please ensure that the conversion is done.
-      }
-
-      *r++ = static_cast<char>(value);
+    unsigned short value =
+        static_cast<unsigned short>((urlDecodeUniHexNibble(ts[2]) << 12) |
+                                    (urlDecodeUniHexNibble(ts[3]) << 8) |
+                                    (urlDecodeUniHexNibble(ts[4]) << 4) |
+                                    urlDecodeUniHexNibble(ts[5]));
+    // Find the corresponding character in the unicode map
+    // TODO(zhouyu 2025-05-21): The current implementation only supports 20127 codepage,
+    // it's ingnore the configuration that specifyed by SecUnicodeMapFile directive.
+    // Please support other unicode maps in the future.
+    auto it = unicode_map_20127.find(value);
+    if (it != unicode_map_20127.end()) {
+      value = static_cast<unsigned char>(it->second);
+    } else {
+      // If not found, use lower 8 bits of the value
+      value &= 0xff;
     }
+
+    *r++ = static_cast<char>(value);
   }
 
   HEX = [0-9a-fA-F];
@@ -165,6 +167,10 @@ static const std::unordered_map<int, char> unicode_map_20127 = {
 
 static bool urlDecodeUni(std::string_view input, std::string& result) {
   result.clear();
+  if (input.empty() || (::memchr(input.data(), '%', input.size()) == nullptr &&
+                        ::memchr(input.data(), '+', input.size()) == nullptr)) {
+    return false;
+  }
   char* r = nullptr;
 
   const char* p = input.data();
@@ -193,36 +199,23 @@ static bool urlDecodeUni(std::string_view input, std::string& result) {
   action skip {}
 
   action decode_hex {
-    std::string decode;
-    if(hexDecode({ts + 1, 2},decode) && !decode.empty()){
-      result += decode.front();
-    }
+    result += static_cast<char>((urlDecodeUniHexNibble(ts[1]) << 4) | urlDecodeUniHexNibble(ts[2]));
   }
 
   action decode_unicode {
-    std::string decode;
-    if(hexDecode({ts + 2, 4},decode) && decode.size() == 2){
-      unsigned short value = static_cast<unsigned char>(decode[0]) << 8 | static_cast<unsigned char>(decode[1]);
-      
-      // Find the corresponding character in the unicode map
-      // TODO(zhouyu 2025-05-21): The current implementation only supports 20127 codepage, 
-      // it's ingnore the configuration that specifyed by SecUnicodeMapFile directive.
-      // Please support other unicode maps in the future.
-      auto it = unicode_map_20127.find(value);
-      if(it != unicode_map_20127.end()) {
-        value = it->second;
-      }else {
-        // If not found, use lower 8 bits of the value
-        value &= 0xff;
-
-        // Then convert the full-width character to half-width
-        // This step is not necessary, because the unicode_map_20127 already contains the conversion. 
-        // TODO(zhouyu 2025-05-27): Convert the full-width character to half-width. If 
-        // adding new unicode maps, please ensure that the conversion is done.
-      }
-
-      result += static_cast<char>(value);
+    unsigned short value =
+        static_cast<unsigned short>((urlDecodeUniHexNibble(ts[2]) << 12) |
+                                    (urlDecodeUniHexNibble(ts[3]) << 8) |
+                                    (urlDecodeUniHexNibble(ts[4]) << 4) |
+                                    urlDecodeUniHexNibble(ts[5]));
+    auto it = unicode_map_20127.find(value);
+    if (it != unicode_map_20127.end()) {
+      value = static_cast<unsigned char>(it->second);
+    } else {
+      value &= 0xff;
     }
+
+    result += static_cast<char>(value);
   }
 
   HEX = [0-9a-fA-F];

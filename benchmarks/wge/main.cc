@@ -1,5 +1,11 @@
+#include <algorithm>
 #include <array>
+#include <chrono>
+#include <cstdint>
+#include <getopt.h>
+#include <iomanip>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <set>
@@ -9,6 +15,7 @@
 #include <unistd.h>
 #include <wge/common/duration.h>
 #include <wge/engine.h>
+#include <wge/transaction_pool.h>
 
 #include "../test_data/test_data.h"
 
@@ -43,9 +50,10 @@ void recordRuleHit(size_t request_id, int request_type, const std::vector<size_t
 #endif
 
 #ifdef DEBUG
-void process(Wge::Engine& engine, const HttpInfo& http_info, size_t request_id, int request_type) {
+void processTransaction(Wge::Transaction& t, const HttpInfo& http_info, size_t request_id,
+                        int request_type) {
 #else
-void process(Wge::Engine& engine, const HttpInfo& http_info) {
+void processTransaction(Wge::Transaction& t, const HttpInfo& http_info) {
 #endif
   Wge::HeaderFind request_header_find = [&](const std::string& key) {
     std::vector<std::string_view> result;
@@ -83,12 +91,11 @@ void process(Wge::Engine& engine, const HttpInfo& http_info) {
     }
   };
 
-  auto t = engine.makeTransaction();
-  t->processConnection("192.168.1.100", 20000, "192.168.1.200", 80);
-  t->processUri(http_info.request_uri_, http_info.request_method_, http_info.request_version_);
+  t.processConnection("192.168.1.100", 20000, "192.168.1.200", 80);
+  t.processUri(http_info.request_uri_, http_info.request_method_, http_info.request_version_);
 #ifdef DEBUG
   std::vector<size_t> rule_ids;
-  t->processRequestHeaders(
+  t.processRequestHeaders(
       request_header_find, request_header_traversal, http_info.request_headers_.size(),
       [](const Wge::Rule& rule, void* user_data) {
         std::vector<size_t>& rule_ids = *static_cast<std::vector<size_t>*>(user_data);
@@ -98,13 +105,13 @@ void process(Wge::Engine& engine, const HttpInfo& http_info) {
 
   recordRuleHit(request_id, request_type, rule_ids);
 #else
-  t->processRequestHeaders(request_header_find, request_header_traversal,
-                           http_info.request_headers_.size());
+  t.processRequestHeaders(request_header_find, request_header_traversal,
+                          http_info.request_headers_.size());
 #endif
 
 #ifdef DEBUG
   rule_ids.clear();
-  t->processRequestBody(
+  t.processRequestBody(
       http_info.request_body_,
       [](const Wge::Rule& rule, void* user_data) {
         std::vector<size_t>& rule_ids = *static_cast<std::vector<size_t>*>(user_data);
@@ -114,12 +121,12 @@ void process(Wge::Engine& engine, const HttpInfo& http_info) {
 
   recordRuleHit(request_id, request_type, rule_ids);
 #else
-  t->processRequestBody(http_info.request_body_);
+  t.processRequestBody(http_info.request_body_);
 #endif
 
 #ifdef DEBUG
   rule_ids.clear();
-  t->processResponseHeaders(
+  t.processResponseHeaders(
       http_info.response_status_code_, http_info.response_protocol_, response_header_find,
       response_header_traversal, http_info.response_headers_.size(),
       [](const Wge::Rule& rule, void* user_data) {
@@ -130,14 +137,14 @@ void process(Wge::Engine& engine, const HttpInfo& http_info) {
 
   recordRuleHit(request_id, request_type, rule_ids);
 #else
-  t->processResponseHeaders(http_info.response_status_code_, http_info.response_protocol_,
-                            response_header_find, response_header_traversal,
-                            http_info.response_headers_.size());
+  t.processResponseHeaders(http_info.response_status_code_, http_info.response_protocol_,
+                           response_header_find, response_header_traversal,
+                           http_info.response_headers_.size());
 #endif
 
 #ifdef DEBUG
   rule_ids.clear();
-  t->processResponseBody(
+  t.processResponseBody(
       http_info.response_body_,
       [](const Wge::Rule& rule, void* user_data) {
         std::vector<size_t>& rule_ids = *static_cast<std::vector<size_t>*>(user_data);
@@ -147,29 +154,78 @@ void process(Wge::Engine& engine, const HttpInfo& http_info) {
 
   recordRuleHit(request_id, request_type, rule_ids);
 #else
-  t->processResponseBody(http_info.response_body_);
+  t.processResponseBody(http_info.response_body_);
 #endif
 }
 
+#ifdef DEBUG
+void process(Wge::Engine& engine, Wge::LocalTransactionPool* pool, const HttpInfo& http_info,
+             size_t request_id, int request_type) {
+  if (pool) {
+    auto t = pool->acquire();
+    processTransaction(*t, http_info, request_id, request_type);
+  } else {
+    auto t = engine.makeTransaction();
+    processTransaction(*t, http_info, request_id, request_type);
+  }
+}
+#else
+void process(Wge::Engine& engine, Wge::LocalTransactionPool* pool, const HttpInfo& http_info) {
+  if (pool) {
+    auto t = pool->acquire();
+    processTransaction(*t, http_info);
+  } else {
+    auto t = engine.makeTransaction();
+    processTransaction(*t, http_info);
+  }
+}
+#endif
+
 void thread_func(Wge::Engine& engine, uint32_t max_test_count, const TestData& test_data_white,
-                 const TestData& test_data_black) {
+                 const TestData& test_data_black, bool use_pool,
+                 std::vector<uint32_t>* latencies_ns) {
+  Wge::LocalTransactionPool local_pool(engine, 4);
+  Wge::LocalTransactionPool* pool_ptr = use_pool ? &local_pool : nullptr;
+
   while (true) {
     auto& white_data = test_data_white.getHttpInfos();
     auto& black_data = test_data_black.getHttpInfos();
 
 #ifdef DEBUG
     for (size_t i = 0; i < white_data.size(); ++i) {
-      process(engine, white_data[i], i, 0);
+      process(engine, pool_ptr, white_data[i], i, 0);
     }
     for (size_t i = 0; i < black_data.size(); ++i) {
-      process(engine, black_data[i], i, 1);
+      process(engine, pool_ptr, black_data[i], i, 1);
     }
 #else
-    for (auto& http_info : white_data) {
-      process(engine, http_info);
-    }
-    for (auto& http_info : black_data) {
-      process(engine, http_info);
+    if (latencies_ns != nullptr) {
+      auto prev = std::chrono::steady_clock::now();
+      for (auto& http_info : white_data) {
+        process(engine, pool_ptr, http_info);
+        const auto now = std::chrono::steady_clock::now();
+        const auto ns =
+            std::chrono::duration_cast<std::chrono::nanoseconds>(now - prev).count();
+        latencies_ns->push_back(
+            static_cast<uint32_t>(std::min<int64_t>(ns, std::numeric_limits<uint32_t>::max())));
+        prev = now;
+      }
+      for (auto& http_info : black_data) {
+        process(engine, pool_ptr, http_info);
+        const auto now = std::chrono::steady_clock::now();
+        const auto ns =
+            std::chrono::duration_cast<std::chrono::nanoseconds>(now - prev).count();
+        latencies_ns->push_back(
+            static_cast<uint32_t>(std::min<int64_t>(ns, std::numeric_limits<uint32_t>::max())));
+        prev = now;
+      }
+    } else {
+      for (auto& http_info : white_data) {
+        process(engine, pool_ptr, http_info);
+      }
+      for (auto& http_info : black_data) {
+        process(engine, pool_ptr, http_info);
+      }
     }
 #endif
 
@@ -187,6 +243,7 @@ int main(int argc, char* argv[]) {
   uint32_t concurrency = std::thread::hardware_concurrency();
   // The maximum requests number of tests, default 100000
   uint32_t max_test_count = 100000;
+  bool use_pool = false;
 
 #ifdef DEBUG
   concurrency = 1;
@@ -194,8 +251,13 @@ int main(int argc, char* argv[]) {
 #endif
 
   // Parse command line arguments
+  static const struct option long_options[] = {
+      {"pool", no_argument, nullptr, 'p'},
+      {"help", no_argument, nullptr, 'h'},
+      {nullptr, 0, nullptr, 0},
+  };
   int opt;
-  while ((opt = getopt(argc, argv, "c:n:h")) != -1) {
+  while ((opt = getopt_long(argc, argv, "c:n:ph", long_options, nullptr)) != -1) {
     switch (opt) {
     case 'c':
       try {
@@ -214,6 +276,9 @@ int main(int argc, char* argv[]) {
         usage();
         return 1;
       }
+      break;
+    case 'p':
+      use_pool = true;
       break;
     case 'h':
     default:
@@ -290,21 +355,31 @@ int main(int argc, char* argv[]) {
 #ifndef DEBUG
   // CPU warmup
   std::vector<std::thread> warmup_threads;
-  for (int i = 0; i < concurrency; ++i) {
-    warmup_threads.emplace_back(std::thread(thread_func, std::ref(engine), 1000,
-                                            std::ref(test_data_white), std::ref(test_data_black)));
+  for (uint32_t i = 0; i < concurrency; ++i) {
+    warmup_threads.emplace_back(thread_func, std::ref(engine), 1000, std::ref(test_data_white),
+                                std::ref(test_data_black), use_pool, nullptr);
   }
   for (auto& thread : warmup_threads) {
     thread.join();
   }
+  test_count = 0;
 #endif
+
+  // Pre-reserve per-thread latency buffers outside the timed window.
+  std::vector<std::vector<uint32_t>> thread_latencies(concurrency);
+  const size_t est_per_thread =
+      (concurrency > 0 ? (static_cast<size_t>(max_test_count) / concurrency) : max_test_count) +
+      256;
+  for (auto& v : thread_latencies) {
+    v.reserve(est_per_thread);
+  }
 
   // Start benchmark
   std::vector<std::thread> threads;
   Wge::Common::Duration duration;
-  for (int i = 0; i < concurrency; ++i) {
-    threads.emplace_back(std::thread(thread_func, std::ref(engine), max_test_count,
-                                     std::ref(test_data_white), std::ref(test_data_black)));
+  for (uint32_t i = 0; i < concurrency; ++i) {
+    threads.emplace_back(thread_func, std::ref(engine), max_test_count, std::ref(test_data_white),
+                         std::ref(test_data_black), use_pool, &thread_latencies[i]);
   }
 
   // Wait for all threads to finish
@@ -319,6 +394,31 @@ int main(int argc, char* argv[]) {
   std::cout << "Total time: " << duration.milliseconds() << "ms" << std::endl;
   std::cout << std::fixed << std::setprecision(3)
             << "QPS:" << 1000.0 * test_count / duration.milliseconds() << std::endl;
+  std::cout << "Mode: " << (use_pool ? "pooled" : "fresh") << std::endl;
+
+  std::vector<uint32_t> all_latencies;
+  size_t total_samples = 0;
+  for (const auto& v : thread_latencies) {
+    total_samples += v.size();
+  }
+  all_latencies.reserve(total_samples);
+  for (const auto& v : thread_latencies) {
+    all_latencies.insert(all_latencies.end(), v.begin(), v.end());
+  }
+  if (!all_latencies.empty()) {
+    auto percentileUs = [&](double p) {
+      size_t idx = static_cast<size_t>(p * static_cast<double>(all_latencies.size() - 1));
+      std::nth_element(all_latencies.begin(),
+                       all_latencies.begin() + static_cast<std::ptrdiff_t>(idx),
+                       all_latencies.end());
+      return static_cast<double>(all_latencies[idx]) / 1000.0;
+    };
+    const double p99 = percentileUs(0.99);
+    const double p95 = percentileUs(0.95);
+    const double p50 = percentileUs(0.50);
+    std::cout << std::fixed << std::setprecision(2) << "Latency (us): P50=" << p50
+              << " P95=" << p95 << " P99=" << p99 << std::endl;
+  }
 #else
   // In debug mode, print the hit rules for each request
   for (const auto& [request_id, hit_rules] : white_request_hit_rules) {
@@ -340,11 +440,13 @@ int main(int argc, char* argv[]) {
 }
 
 void usage() {
-  std::cout << R"(USAGE: modsecurity_benchmark [-c concurrency] [-n test count]
+  std::cout << R"(USAGE: modsecurity_benchmark [-c concurrency] [-n test count] [-p|--pool]
        -c concurrency
                thread count, default is the number of CPU cores
        -n test count
-               the maximum requests number of tests, default 10000000
+               the maximum requests number of tests, default 100000
+       -p, --pool
+               reuse per-thread Transaction instances via LocalTransactionPool
 
 )" << std::endl;
 }

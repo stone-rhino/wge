@@ -20,6 +20,7 @@
  */
 #pragma once
 
+#include "auto_decode.h"
 #include "base64_decode.h"
 #include "base64_decode_ext.h"
 #include "base64_encode.h"

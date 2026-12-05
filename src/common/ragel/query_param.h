@@ -1,5 +1,5 @@
 /**
- * Copyright (c) 2024-2025 Stone Rhino and contributors.
+ * Copyright (c) 2024-2026 Stone Rhino and contributors.
  *
  * MIT License (http://opensource.org/licenses/MIT)
  *
@@ -20,6 +20,7 @@
  */
 #pragma once
 
+#include <cstddef>
 #include <forward_list>
 #include <list>
 #include <string>
@@ -32,7 +33,18 @@ namespace Common {
 namespace Ragel {
 class QueryParam {
 public:
-  void init(std::string_view query_param_str, std::forward_list<std::string>& urldecoded_buffer);
+  void init(std::string_view query_param_str, std::forward_list<std::string>& urldecoded_buffer,
+            size_t max_params = 0);
+
+  void setMaxParams(size_t max_params) noexcept { max_params_ = max_params; }
+  [[nodiscard]] size_t maxParams() const noexcept { return max_params_; }
+  [[nodiscard]] bool isParamLimitExceeded() const noexcept { return param_limit_exceeded_; }
+
+  void clear() {
+    query_param_map_.clear();
+    query_param_linked_.clear();
+    param_limit_exceeded_ = false;
+  }
 
 public:
   const std::unordered_multimap<std::string_view, std::string_view>& get() const {
@@ -57,6 +69,10 @@ public:
       if (value.empty()) {
         continue;
       }
+      if (max_params_ > 0 && query_param_linked_.size() >= max_params_) {
+        param_limit_exceeded_ = true;
+        break;
+      }
 
       query_param_linked_.emplace_back(key, value);
       query_param_map_.emplace(key, value);
@@ -66,6 +82,8 @@ public:
 private:
   std::unordered_multimap<std::string_view, std::string_view> query_param_map_;
   std::vector<std::pair<std::string_view, std::string_view>> query_param_linked_;
+  size_t max_params_{0};
+  bool param_limit_exceeded_{false};
 };
 } // namespace Ragel
 } // namespace Common

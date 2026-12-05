@@ -20,11 +20,15 @@
  */
 #pragma once
 
+#include <algorithm>
 #include <fstream>
+#include <limits>
 #include <mutex>
 #include <string_view>
 #include <unordered_map>
 #include <vector>
+
+#include <hs/hs.h>
 
 #include "operator_base.h"
 
@@ -32,6 +36,8 @@
 #include "../common/file.h"
 #include "../common/hyperscan/scanner.h"
 #include "../common/log.h"
+#include "../common/regex_prefilter.h"
+#include "../common/string.h"
 
 namespace Wge {
 namespace Operator {
@@ -70,6 +76,7 @@ public:
     std::ifstream ifs(file_path);
     if (ifs.is_open()) {
       expression_list_.load(ifs, true, true, true, false, false);
+      initPrefilter();
     } else {
       WGE_LOG_ERROR("Failed to open hyperscan database file: {}", file_path);
     }
@@ -86,6 +93,10 @@ public:
   // The PmFromFile operator must be called init before call the evaluate function
   void init(const std::string& serialize_dir);
 
+  size_t minLen() const { return min_len_; }
+  bool hasReqMask() const { return has_req_mask_; }
+  const Common::ByteMask256& reqMask() const { return req_mask_; }
+
 public:
   void evaluate(Transaction& t, const Common::Variant& operand, Results& results) const override {
     performComparison<std::string_view, std::string_view>(
@@ -97,6 +108,16 @@ public:
             results.emplace_back(false);
             return;
           }
+          if (left_operand.size() < obj->min_len_)
+            [[unlikely]] {
+              results.emplace_back(false);
+              return;
+            }
+          if (obj->has_req_mask_ && !obj->req_mask_.intersects(t.getByteMask(left_operand)))
+            [[likely]] {
+              results.emplace_back(false);
+              return;
+            }
 
           // The hyperscan scanner is thread-safe, so we can use the same scanner for all
           // transactions.
@@ -127,7 +148,66 @@ public:
   }
 
 private:
+  void initPrefilter() {
+    if (!expression_list_.literal() || expression_list_.size() == 0) {
+      return;
+    }
+    const size_t n = expression_list_.size();
+    const char** exprs = expression_list_.exprRawData();
+    const size_t* lens = expression_list_.exprLenRawData();
+    const unsigned int* flags = expression_list_.flagsRawData();
+    if (!exprs || !lens || !flags) {
+      return;
+    }
+    size_t min_l = std::numeric_limits<size_t>::max();
+    Common::ByteMask256 union_mask;
+    for (size_t i = 0; i < n; ++i) {
+      const size_t len = lens[i];
+      if (len == 0) {
+        return; // Empty pattern matches any input; disable prefilter.
+      }
+      min_l = std::min(min_l, len);
+      const unsigned char* s = reinterpret_cast<const unsigned char*>(exprs[i]);
+      const bool caseless = (flags[i] & HS_FLAG_CASELESS) != 0;
+      const bool utf8 = (flags[i] & HS_FLAG_UTF8) != 0;
+      Common::ByteMask256 best_byte;
+      int best_score = 1000000;
+      for (size_t j = 0; j < len; ++j) {
+        const unsigned char c = s[j];
+        Common::ByteMask256 m;
+        if (caseless && ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'))) {
+          const uint8_t lo = Common::asciiToLower(c);
+          m.set(lo);
+          m.set(static_cast<uint8_t>(lo - ('a' - 'A')));
+          if (utf8 && (lo == 's' || lo == 'k')) {
+            m.setNonAscii();
+          }
+        } else {
+          m.set(c);
+          if (caseless && utf8 && c >= 128) {
+            m.setNonAscii();
+          }
+        }
+        const int score = m.selectivityScore();
+        if (score < best_score) {
+          best_score = score;
+          best_byte = m;
+        }
+      }
+      union_mask.orWith(best_byte);
+    }
+    min_len_ = min_l;
+    const int pop = union_mask.popcount();
+    if (pop > 0 && pop < 254) {
+      req_mask_ = union_mask;
+      has_req_mask_ = true;
+    }
+  }
+
   std::unique_ptr<Common::Hyperscan::Scanner> scanner_;
+  size_t min_len_{0};
+  bool has_req_mask_{false};
+  Common::ByteMask256 req_mask_;
 
   // Cache the hyperscan database
   static std::unordered_map<std::string, std::shared_ptr<Common::Hyperscan::HsDataBase>>

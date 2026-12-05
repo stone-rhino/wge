@@ -20,11 +20,21 @@
  */
 #pragma once
 
+#include <cstring>
 #include <string>
 #include <string_view>
 
-#include "hex_decode.h"
 #include "src/transformation/stream_util.h"
+
+static inline unsigned char urlDecodeHexNibble(char c) {
+  if (c >= '0' && c <= '9') {
+    return static_cast<unsigned char>(c - '0');
+  }
+  if (c >= 'a' && c <= 'f') {
+    return static_cast<unsigned char>(10 + (c - 'a'));
+  }
+  return static_cast<unsigned char>(10 + (c - 'A'));
+}
 
 // clang-format off
 %%{
@@ -45,10 +55,7 @@
   }
 
   action decode_hex {
-    std::string decode;
-    if(hexDecode({ts + 1, 2},decode) && !decode.empty()){
-      *r++ = decode.front();
-    }
+    *r++ = static_cast<char>((urlDecodeHexNibble(ts[1]) << 4) | urlDecodeHexNibble(ts[2]));
   }
 
   action decode_plus {
@@ -80,6 +87,10 @@
 
 static bool urlDecode(std::string_view input, std::string& result, bool decode_plus = true) {
   result.clear();
+  if (input.empty() || (::memchr(input.data(), '%', input.size()) == nullptr &&
+                        ::memchr(input.data(), '+', input.size()) == nullptr)) {
+    return false;
+  }
   char* r = nullptr;
 
   const char* p = input.data();
@@ -108,10 +119,7 @@ static bool urlDecode(std::string_view input, std::string& result, bool decode_p
   action skip {}
 
   action decode_hex {
-    std::string decode;
-    if(hexDecode({ts + 1, 2},decode) && !decode.empty()){
-      result += decode.front();
-    }
+    result += static_cast<char>((urlDecodeHexNibble(ts[1]) << 4) | urlDecodeHexNibble(ts[2]));
   }
 
   action decode_plus {

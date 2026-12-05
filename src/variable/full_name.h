@@ -21,6 +21,7 @@
 #pragma once
 
 #include <string>
+#include <string_view>
 
 #include <string.h>
 
@@ -41,15 +42,16 @@ struct FullName {
   }
 
   bool operator==(const FullName& full_name) const {
-    if (main_name_.data() == full_name.main_name_.data()) {
+    if (main_name_.data() == full_name.main_name_.data() &&
+        main_name_.size() == full_name.main_name_.size()) {
       return sub_name_ == full_name.sub_name_;
     }
 
-    return false;
+    return main_name_ == full_name.main_name_ && sub_name_ == full_name.sub_name_;
   }
 
   friend size_t hash_value(const FullName& full_name) {
-    return std::hash<const char*>()(full_name.main_name_.data()) ^
+    return std::hash<std::string_view>()(full_name.main_name_) ^
            (std::hash<std::string_view>()(full_name.sub_name_) << 2);
   }
 };

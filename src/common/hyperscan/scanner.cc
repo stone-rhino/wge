@@ -45,59 +45,68 @@ void Scanner::registPcreRemoveDuplicateCallback(Scratch::PcreRemoveDuplicateCall
 
 void Scanner::blockScan(std::string_view data, ScanMode mode, Scratch::MatchCallback cb,
                         void* user_data) const {
+  if (!hs_db_ || !hs_db_->blockNative())
+    [[unlikely]] { return; }
+
+  // Ensure worker scratch reflects any newly compiled databases
+  if (worker_scratch_->localBlockVersion() != HsDataBase::mainScratch().blockVersion())
+    [[unlikely]] { worker_scratch_->syncBlockFrom(HsDataBase::mainScratch()); }
+
   // Overwrite the match callback and user data
   if (cb) {
     std::swap(worker_scratch_->match_cb_, cb);
     std::swap(worker_scratch_->match_cb_user_data_, user_data);
   }
 
-  GreedyMatchCache greedy_match_cache;
-  if (!data.empty())
+  if (!data.empty() && data.length() <= std::numeric_limits<unsigned int>::max())
     [[likely]] {
       worker_scratch_->curr_match_data_ = data;
       hs_error_t err;
-      if (mode == ScanMode::GreedyAndGlobal || mode == ScanMode::Greedy)
+      if (mode == ScanMode::Normal)
         [[likely]] {
-          greedy_match_cache.reserve(64);
-          err =
-              ::hs_scan(hs_db_->blockNative(), data.data(), data.length(), 0,
-                        worker_scratch_->block_scratch_, greedyMatchCallback, &greedy_match_cache);
+          err = ::hs_scan(hs_db_->blockNative(), data.data(),
+                          static_cast<unsigned int>(data.length()), 0,
+                          worker_scratch_->block_scratch_, matchCallback,
+                          const_cast<Scanner*>(this));
+          if (err != HS_SUCCESS && err != HS_SCAN_TERMINATED)
+            [[unlikely]] { WGE_LOG_ERROR("block mode hs_scan error"); }
         }
       else {
-        err = ::hs_scan(hs_db_->blockNative(), data.data(), data.length(), 0,
-                        worker_scratch_->block_scratch_, matchCallback, const_cast<Scanner*>(this));
-      }
-      if (err != HS_SUCCESS && err != HS_SCAN_TERMINATED)
-        [[unlikely]] { WGE_LOG_ERROR("block mode hs_scan error"); }
-    }
+        GreedyMatchCache greedy_match_cache;
+        greedy_match_cache.reserve(64);
+        err = ::hs_scan(hs_db_->blockNative(), data.data(),
+                        static_cast<unsigned int>(data.length()), 0,
+                        worker_scratch_->block_scratch_, greedyMatchCallback, &greedy_match_cache);
+        if (err != HS_SUCCESS && err != HS_SCAN_TERMINATED)
+          [[unlikely]] { WGE_LOG_ERROR("block mode hs_scan error"); }
 
-  // Process the greedy match cache
-  if (mode == ScanMode::GreedyAndGlobal || mode == ScanMode::Greedy) {
-    for (const auto& [id, from_to_map] : greedy_match_cache) {
-      int cease = 0;
-      if (mode == ScanMode::GreedyAndGlobal) {
-        for (auto [from, to] : from_to_map) {
-          // Notify matched
-          cease = matchCallback(id, from, to, 0, const_cast<Scanner*>(this));
+        // Process the greedy match cache
+        for (const auto& [id, from_to_map] : greedy_match_cache) {
+          int cease = 0;
+          if (mode == ScanMode::GreedyAndGlobal) {
+            for (auto [from, to] : from_to_map) {
+              // Notify matched
+              cease = matchCallback(id, from, to, 0, const_cast<Scanner*>(this));
+              if (cease) {
+                break;
+              }
+            }
+          } else {
+            // Get the first match only
+            if (!from_to_map.empty())
+              [[likely]] {
+                auto first_match = from_to_map.begin();
+                cease = matchCallback(id, first_match->first, first_match->second, 0,
+                                      const_cast<Scanner*>(this));
+              }
+          }
+
           if (cease) {
             break;
           }
         }
-      } else {
-        // Get the first match only
-        if (!from_to_map.empty())
-          [[likely]] {
-            auto first_match = from_to_map.begin();
-            cease = matchCallback(id, first_match->first, first_match->second, 0,
-                                  const_cast<Scanner*>(this));
-          }
-      }
-
-      if (cease) {
-        break;
       }
     }
-  }
 
   // Reset the match callback and user data
   if (cb) {
@@ -108,6 +117,12 @@ void Scanner::blockScan(std::string_view data, ScanMode mode, Scratch::MatchCall
 
 void Scanner::streamScanStart() const {
   assert(worker_scratch_->stream_id_ == nullptr);
+  if (!hs_db_ || !hs_db_->streamNative())
+    [[unlikely]] { return; }
+
+  if (worker_scratch_->localStreamVersion() != HsDataBase::mainScratch().streamVersion())
+    [[unlikely]] { worker_scratch_->syncStreamFrom(HsDataBase::mainScratch()); }
+
   ::hs_open_stream(hs_db_->streamNative(), 0, &worker_scratch_->stream_id_);
 }
 
@@ -138,13 +153,14 @@ int Scanner::matchCallback(unsigned int id, unsigned long long from, unsigned lo
   uint64_t real_id = scanner->hs_db_->getRealId(id);
   int cease = 0;
 
-  // Try again with the pcre
-  // Although the pcre scanner is member of the hyperscan scanner, but it is not stateful means that
-  // it is thread safe. We use it directly.
-  auto& pcre = *(scanner->pcre_);
-  auto pcre_pattern = pcre.getPattern(real_id);
+  // Try again with the pcre if the database has associated PCRE fallback patterns.
+  // Although the pcre scanner is a member of the hyperscan scanner, it is thread safe.
+  const Pcre::Pattern* pcre_pattern = nullptr;
+  if (!scanner->hs_db_->getPcrePatternList().empty())
+    [[unlikely]] { pcre_pattern = scanner->pcre_->getPattern(real_id); }
   if (pcre_pattern)
     [[unlikely]] {
+      auto& pcre = *(scanner->pcre_);
       // Format of the data to be scanned by pcre:
       // +----------------------------------+---------------------------------+
       // to - max_pcre_scan_front_len       to                 to + max_pcre_scan_back_len

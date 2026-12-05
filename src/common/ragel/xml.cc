@@ -1,5 +1,5 @@
 /**
- * Copyright (c) 2024-2025 Stone Rhino and contributors.
+ * Copyright (c) 2024-2026 Stone Rhino and contributors.
  *
  * MIT License (http://opensource.org/licenses/MIT)
  *
@@ -25,11 +25,19 @@
 namespace Wge {
 namespace Common {
 namespace Ragel {
-void Xml::init(std::string_view xml_str, std::forward_list<std::string>& html_decode_buffer) {
+void Xml::init(std::string_view xml_str, std::forward_list<std::string>& html_decode_buffer,
+               size_t max_depth) {
+  attributes_.clear();
+  tags_.clear();
+  tag_values_str_.clear();
+  depth_limit_exceeded_ = false;
+
+  const size_t effective_max_depth = (max_depth > 0) ? max_depth : max_depth_;
   attributes_.reserve(20);
   tags_.reserve(20);
   tag_values_str_.reserve(xml_str.size() / 2 + 1);
-  parseXml(xml_str, attributes_, tags_, tag_values_str_, html_decode_buffer);
+  parseXml(xml_str, attributes_, tags_, tag_values_str_, html_decode_buffer, effective_max_depth,
+           &depth_limit_exceeded_);
 }
 } // namespace Ragel
 } // namespace Common

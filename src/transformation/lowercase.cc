@@ -20,12 +20,40 @@
  */
 #include "lowercase.h"
 
+#include <cstring>
+
 #include <lowercase.h>
 
 namespace Wge {
 namespace Transformation {
 bool LowerCase::evaluate(std::string_view data, std::string& result) const {
-  return lowercase(data, result);
+  (void)&lowercase;
+  const char* p = data.data();
+  const size_t n = data.size();
+  size_t first_upper = n;
+  for (size_t i = 0; i < n; ++i) {
+    if (static_cast<unsigned char>(p[i] - 'A') <= static_cast<unsigned char>('Z' - 'A')) {
+      first_upper = i;
+      break;
+    }
+  }
+  if (first_upper == n) {
+    result.clear();
+    return false;
+  }
+
+  result.resize(n);
+  char* out = result.data();
+  if (first_upper > 0) {
+    std::memcpy(out, p, first_upper);
+  }
+  for (size_t i = first_upper; i < n; ++i) {
+    unsigned char c = static_cast<unsigned char>(p[i]);
+    out[i] = (static_cast<unsigned char>(c - 'A') <= static_cast<unsigned char>('Z' - 'A'))
+                 ? static_cast<char>(c + 32)
+                 : static_cast<char>(c);
+  }
+  return true;
 }
 
 std::unique_ptr<StreamState, std::function<void(StreamState*)>> LowerCase::newStream() const {

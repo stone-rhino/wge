@@ -20,6 +20,7 @@
  */
 #pragma once
 
+#include <cstring>
 #include <string>
 #include <string_view>
 
@@ -61,6 +62,9 @@
 
 static bool removeNulls(std::string_view input, std::string& result) {
   result.clear();
+  if (input.empty() || ::memchr(input.data(), '\0', input.size()) == nullptr) {
+    return false;
+  }
   char* r = nullptr;
 
   const char* p = input.data();

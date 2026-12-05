@@ -173,15 +173,6 @@ void ExpressionList::clear() {
   pcre_pattern_list_.clear();
 }
 
-uint64_t ExpressionList::getRealId(unsigned int id) const {
-  assert(id < real_ids_.size());
-  if (id < real_ids_.size()) {
-    return real_ids_.at(id);
-  }
-
-  return -1;
-}
-
 std::string ExpressionList::sha1() const {
   Common::Sha1 sha1;
 

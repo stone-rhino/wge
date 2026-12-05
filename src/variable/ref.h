@@ -53,8 +53,11 @@ public:
 
   const Common::PropertyTree* getMatchedPTree(Transaction& t) const override {
     auto ref = t.getReference(key_);
+    if (!ref) {
+      return nullptr;
+    }
 
-    for (int i = 0; i < parent_count_; ++i) {
+    for (size_t i = 0; i < parent_count_; ++i) {
       ref = ref->parent();
       if (!ref) {
         WGE_LOG_WARN("Ref parent is nullptr!");

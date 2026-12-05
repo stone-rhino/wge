@@ -20,6 +20,9 @@
  */
 #include "rule.h"
 
+#include <algorithm>
+#include <cctype>
+
 #include "../rule.h"
 
 namespace Wge {
@@ -30,38 +33,49 @@ void Rule::initEvaluateFunc() {
       evaluate_func_map = {
           {"id",
            [](Transaction& t, Common::EvaluateResults& result, bool is_count) {
+             const auto* rule = t.getCurrentEvaluateRule();
+             if (!rule) {
+               return;
+             }
              if (is_count) {
-               result.emplace_back(t.getCurrentEvaluateRule()->id() == 0 ? 0 : 1);
+               result.emplace_back(rule->id() == 0 ? 0 : 1);
                return;
              }
 
-             result.emplace_back(static_cast<int64_t>(t.getCurrentEvaluateRule()->id()), "id");
+             result.emplace_back(static_cast<int64_t>(rule->id()), "id");
            }},
           {"phase",
            [](Transaction& t, Common::EvaluateResults& result, bool is_count) {
+             const auto* rule = t.getCurrentEvaluateRule();
+             if (!rule) {
+               return;
+             }
              if (is_count) {
-               result.emplace_back(t.getCurrentEvaluateRule()->phase() == -1 ? 0 : 1);
+               result.emplace_back(rule->phase() == -1 ? 0 : 1);
                return;
              }
 
-             result.emplace_back(t.getCurrentEvaluateRule()->phase(), "phase");
+             result.emplace_back(rule->phase(), "phase");
            }},
           {"operator_value", [](Transaction& t, Common::EvaluateResults& result, bool is_count) {
+             const auto* rule = t.getCurrentEvaluateRule();
+             if (!rule) {
+               return;
+             }
              if (is_count) {
-               result.emplace_back(
-                   static_cast<int64_t>(t.getCurrentEvaluateRule()->operators().size()),
-                   "operator_value");
+               result.emplace_back(static_cast<int64_t>(rule->operators().size()),
+                                   "operator_value");
                return;
              }
 
-             for (auto& op : t.getCurrentEvaluateRule()->operators()) {
+             for (auto& op : rule->operators()) {
                result.emplace_back(op->literalValue(), "operator_value");
              }
            }}};
   std::string sub_name_ignore_case;
   sub_name_ignore_case.reserve(sub_name_.size());
   std::transform(sub_name_.begin(), sub_name_.end(), std::back_inserter(sub_name_ignore_case),
-                 ::tolower);
+                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
   auto iter = evaluate_func_map.find(sub_name_ignore_case);
   if (iter != evaluate_func_map.end()) {
     evaluate_func_ = iter->second;

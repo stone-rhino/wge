@@ -23,10 +23,68 @@
 #include <algorithm>
 
 #include "../assert.h"
+#include "../string.h"
 
 namespace Wge {
 namespace Common {
 namespace LiteralMatch {
+namespace {
+inline bool equalsIgnoreCase(std::string_view subject, std::string_view lower_pattern) {
+  if (subject.size() != lower_pattern.size()) {
+    return false;
+  }
+  for (size_t i = 0; i < subject.size(); ++i) {
+    if (asciiToLower(static_cast<unsigned char>(subject[i])) !=
+        static_cast<unsigned char>(lower_pattern[i])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+inline bool startsWithIgnoreCase(std::string_view subject, std::string_view lower_pattern) {
+  if (subject.size() < lower_pattern.size()) {
+    return false;
+  }
+  for (size_t i = 0; i < lower_pattern.size(); ++i) {
+    if (asciiToLower(static_cast<unsigned char>(subject[i])) !=
+        static_cast<unsigned char>(lower_pattern[i])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+inline bool endsWithIgnoreCase(std::string_view subject, std::string_view lower_pattern) {
+  if (subject.size() < lower_pattern.size()) {
+    return false;
+  }
+  const size_t offset = subject.size() - lower_pattern.size();
+  for (size_t i = 0; i < lower_pattern.size(); ++i) {
+    if (asciiToLower(static_cast<unsigned char>(subject[offset + i])) !=
+        static_cast<unsigned char>(lower_pattern[i])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+inline size_t findIgnoreCase(std::string_view subject, std::string_view lower_pattern) {
+  if (lower_pattern.empty()) {
+    return 0;
+  }
+  if (subject.size() < lower_pattern.size()) {
+    return std::string_view::npos;
+  }
+  auto it = std::search(subject.begin(), subject.end(), lower_pattern.begin(), lower_pattern.end(),
+                        [](char a, char b) {
+                          return asciiToLower(static_cast<unsigned char>(a)) ==
+                                 static_cast<unsigned char>(b);
+                        });
+  return it != subject.end() ? static_cast<size_t>(it - subject.begin()) : std::string_view::npos;
+}
+} // namespace
+
 Scanner::Scanner(const std::string& pattern, bool case_less)
     : Scanner(std::string_view(pattern), case_less) {}
 
@@ -35,10 +93,28 @@ Scanner::Scanner(std::string_view pattern, bool case_less) : case_less_(case_les
 }
 
 bool Scanner::isLiteralPattern(std::string_view pattern) {
-  static const std::string regex_chars = ".*+?{}[]|()\\";
+  static constexpr std::string_view regex_chars = ".*+?{}[]|()\\^$";
 
-  if (pattern == "^.*$" || pattern == "^.+$") {
+  if (pattern.starts_with("(?i)")) {
+    pattern.remove_prefix(4);
+  }
+
+  if (pattern == "^.*$" || pattern == "^.+$" || pattern == "^$") {
     return true;
+  }
+
+  bool has_anchor_start = pattern.starts_with('^');
+  bool has_anchor_end = pattern.ends_with('$');
+  if (has_anchor_start) {
+    pattern.remove_prefix(1);
+  }
+  if (has_anchor_end && !pattern.empty()) {
+    pattern.remove_suffix(1);
+  }
+
+  // Bare "", "^", "$" should fall back to regex engine to preserve exact anchor semantics.
+  if (pattern.empty()) {
+    return false;
   }
 
   return pattern.find_first_of(regex_chars) == std::string_view::npos;
@@ -46,15 +122,10 @@ bool Scanner::isLiteralPattern(std::string_view pattern) {
 
 void Scanner::match(std::string_view subject,
                     std::vector<std::pair<size_t, size_t>>& result) const {
-  std::string lower_subject;
-  if (case_less_) {
-    lower_subject.reserve(subject.size());
-    std::transform(subject.begin(), subject.end(), std::back_inserter(lower_subject),
-                   [](unsigned char c) { return std::tolower(c); });
-    subject = lower_subject;
-  }
-
   switch (type_) {
+  case LiteralType::Any: {
+    result.emplace_back(0, subject.size());
+  } break;
   case LiteralType::Empty: {
     if (subject.empty()) {
       result.emplace_back(0, 0);
@@ -66,22 +137,22 @@ void Scanner::match(std::string_view subject,
     }
   } break;
   case LiteralType::Exact: {
-    if (subject == pattern_) {
+    if (case_less_ ? equalsIgnoreCase(subject, pattern_) : (subject == pattern_)) {
       result.emplace_back(0, subject.size());
     }
   } break;
   case LiteralType::Prefix: {
-    if (subject.starts_with(pattern_)) {
+    if (case_less_ ? startsWithIgnoreCase(subject, pattern_) : subject.starts_with(pattern_)) {
       result.emplace_back(0, pattern_.size());
     }
   } break;
   case LiteralType::Suffix: {
-    if (subject.ends_with(pattern_)) {
+    if (case_less_ ? endsWithIgnoreCase(subject, pattern_) : subject.ends_with(pattern_)) {
       result.emplace_back(subject.size() - pattern_.size(), subject.size());
     }
   } break;
   case LiteralType::SubString: {
-    auto pos = subject.find(pattern_);
+    auto pos = case_less_ ? findIgnoreCase(subject, pattern_) : subject.find(pattern_);
     if (pos != std::string_view::npos) {
       result.emplace_back(pos, pos + pattern_.size());
     }
@@ -93,15 +164,10 @@ void Scanner::match(std::string_view subject,
 }
 
 bool Scanner::match(std::string_view subject) const {
-  std::string lower_subject;
-  if (case_less_) {
-    lower_subject.reserve(subject.size());
-    std::transform(subject.begin(), subject.end(), std::back_inserter(lower_subject),
-                   [](unsigned char c) { return std::tolower(c); });
-    subject = lower_subject;
-  }
-
   switch (type_) {
+  case LiteralType::Any: {
+    return true;
+  } break;
   case LiteralType::Empty: {
     return subject.empty();
   } break;
@@ -109,16 +175,17 @@ bool Scanner::match(std::string_view subject) const {
     return !subject.empty();
   } break;
   case LiteralType::Exact: {
-    return subject == pattern_;
+    return case_less_ ? equalsIgnoreCase(subject, pattern_) : (subject == pattern_);
   } break;
   case LiteralType::Prefix: {
-    return subject.starts_with(pattern_);
+    return case_less_ ? startsWithIgnoreCase(subject, pattern_) : subject.starts_with(pattern_);
   } break;
   case LiteralType::Suffix: {
-    return subject.ends_with(pattern_);
+    return case_less_ ? endsWithIgnoreCase(subject, pattern_) : subject.ends_with(pattern_);
   } break;
   case LiteralType::SubString: {
-    return subject.find(pattern_) != std::string_view::npos;
+    return (case_less_ ? findIgnoreCase(subject, pattern_) : subject.find(pattern_)) !=
+           std::string_view::npos;
   } break;
   default:
     UNREACHABLE();
@@ -127,22 +194,19 @@ bool Scanner::match(std::string_view subject) const {
 }
 
 void Scanner::determineType(std::string_view pattern) {
-  bool has_anchor_start = pattern.starts_with("^");
-  bool has_anchor_end = pattern.ends_with("$");
-  bool has_case_insensitive = pattern.starts_with("(?i)");
-
   std::string_view actual_pattern = pattern;
-  if (has_case_insensitive) {
+  if (actual_pattern.starts_with("(?i)")) {
     // Remove "(?i)"
     actual_pattern.remove_prefix(4);
     case_less_ = true;
   }
+
+  bool has_anchor_start = actual_pattern.starts_with('^');
   if (has_anchor_start) {
-    // Remove "^"
     actual_pattern.remove_prefix(1);
   }
+  bool has_anchor_end = actual_pattern.ends_with('$');
   if (has_anchor_end) {
-    // Remove "$"
     actual_pattern.remove_suffix(1);
   }
 
@@ -150,15 +214,18 @@ void Scanner::determineType(std::string_view pattern) {
     // Convert to lower case for case-insensitive matching
     pattern_.clear();
     pattern_.reserve(actual_pattern.size());
-    std::transform(actual_pattern.begin(), actual_pattern.end(), std::back_inserter(pattern_),
-                   [](unsigned char c) { return std::tolower(c); });
+    for (char c : actual_pattern) {
+      pattern_.push_back(static_cast<char>(asciiToLower(static_cast<unsigned char>(c))));
+    }
   } else {
     pattern_ = actual_pattern;
   }
 
   if (pattern_.empty()) {
-    type_ = LiteralType::Empty;
-  } else if (pattern_ == ".+" || pattern_ == ".*") {
+    type_ = (has_anchor_start && has_anchor_end) ? LiteralType::Empty : LiteralType::Any;
+  } else if (has_anchor_start && has_anchor_end && pattern_ == ".*") {
+    type_ = LiteralType::Any;
+  } else if (has_anchor_start && has_anchor_end && pattern_ == ".+") {
     type_ = LiteralType::NotEmpty;
   } else if (has_anchor_start && has_anchor_end) {
     type_ = LiteralType::Exact;

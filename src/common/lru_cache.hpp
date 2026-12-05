@@ -21,6 +21,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <functional>
 #include <list>
 #include <mutex>
@@ -67,6 +68,7 @@ public:
     }
 
     if (!value_factory_cb) {
+      map_.readUnlock(key);
       return;
     }
 
@@ -78,10 +80,14 @@ public:
       return;
     }
 
+    // Create the value outside the global LRU mutex while still holding the key's write lock
+    VALUE new_value = value_factory_cb();
+
     // Add node and process
     mutex_.lock();
-    Node node(value_factory_cb());
+    Node node(std::move(new_value));
     cache_.emplace_front(std::move(node));
+    size_.fetch_add(1, std::memory_order_relaxed);
     auto cache_iter = cache_.begin();
     cache_iter->table_iter = map_.insert(key, cache_iter);
     if (found) {
@@ -137,7 +143,7 @@ public:
     mutex_.lock();
 
     auto iter = cache_.begin();
-    for (size_t i = 0; i < pos; i++) {
+    for (size_t i = 0; i < pos && iter != cache_.end(); i++) {
       ++iter;
     }
 
@@ -175,6 +181,7 @@ public:
 
       map_.erase(cache_.rbegin()->table_iter);
       cache_.pop_back();
+      size_.fetch_sub(1, std::memory_order_relaxed);
       map_.writeUnlock(slot_index);
     }
 
@@ -205,6 +212,7 @@ private:
   HashTableType map_;
   std::mutex mutex_;
   size_t max_size_;
+  std::atomic<size_t> size_{0};
 
 private:
   // Find the node and process it
@@ -226,14 +234,14 @@ private:
 
   // Clean the cache, only called after adding a node
   void tryClean(size_t count) {
-    if (cache_.size() <= max_size_) {
+    if (size_.load(std::memory_order_relaxed) <= max_size_) {
       return;
     }
 
     mutex_.lock();
 
     if (cache_.size() > max_size_) {
-      for (size_t i = 0; i < count; ++i) {
+      for (size_t i = 0; i < count && !cache_.empty(); ++i) {
         const size_t slot_index = cache_.back().table_iter.slotIndex();
         if (!map_.tryWriteLock(slot_index)) {
           break;
@@ -241,6 +249,7 @@ private:
 
         map_.erase(cache_.rbegin()->table_iter);
         cache_.pop_back();
+        size_.fetch_sub(1, std::memory_order_relaxed);
         map_.writeUnlock(slot_index);
       }
     }
