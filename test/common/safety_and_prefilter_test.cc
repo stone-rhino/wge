@@ -22,6 +22,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -33,6 +34,7 @@
 #include "common/re2/scanner.h"
 #include "common/regex_prefilter.h"
 #include "persistent_storage/storage.h"
+#include "variable/full_name.h"
 
 namespace Wge {
 namespace Common {
@@ -307,6 +309,29 @@ TEST(PersistentStorageSafetyTest, ConcurrentReadWriteNoUaf) {
   for (auto& th : threads) {
     th.join();
   }
+}
+
+TEST(FullNameSafetyTest, ValueEqualityAndHashAcrossDistinctBuffers) {
+  std::string main1 = "ARGS_GET";
+  std::string main2 = "ARGS_GET";
+  std::string sub1 = "foo";
+  std::string sub2 = "foo";
+  ASSERT_NE(main1.data(), main2.data());
+
+  Variable::FullName a{main1, sub1};
+  Variable::FullName b{main2, sub2};
+  Variable::FullName c{main2, "bar"};
+
+  EXPECT_EQ(a, b);
+  EXPECT_NE(a, c);
+  EXPECT_EQ(std::hash<Variable::FullName>()(a), std::hash<Variable::FullName>()(b));
+
+  std::unordered_map<Variable::FullName, int> map;
+  map.emplace(a, 7);
+  auto it = map.find(b);
+  ASSERT_NE(it, map.end());
+  EXPECT_EQ(it->second, 7);
+  EXPECT_EQ(map.find(c), map.end());
 }
 
 } // namespace Common
