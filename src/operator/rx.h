@@ -20,20 +20,42 @@
  */
 #pragma once
 
-#include <forward_list>
+#include <functional>
 #include <memory>
-#include <mutex>
-#include <unordered_map>
+#include <string>
 #include <variant>
 
 #include "operator_base.h"
 
 #include "../common/assert.h"
 #include "../common/literal_match/scanner.h"
+#include "../common/lru_cache.hpp"
 #include "../common/pcre/scanner.h"
 #include "../common/re2/scanner.h"
 #include "../engine.h"
 #include "../transaction.h"
+
+namespace Wge {
+namespace Operator {
+struct RxMacroCacheKey {
+  std::string pattern_;
+  bool capture_{false};
+
+  bool operator==(const RxMacroCacheKey& other) const {
+    return capture_ == other.capture_ && pattern_ == other.pattern_;
+  }
+};
+} // namespace Operator
+} // namespace Wge
+
+namespace std {
+template <> struct hash<Wge::Operator::RxMacroCacheKey> {
+  size_t operator()(const Wge::Operator::RxMacroCacheKey& key) const noexcept {
+    size_t h = std::hash<std::string>{}(key.pattern_);
+    return h ^ (static_cast<size_t>(key.capture_) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2));
+  }
+};
+} // namespace std
 
 namespace Wge {
 namespace Operator {
@@ -43,6 +65,11 @@ namespace Operator {
  */
 class Rx final : public OperatorBase {
   DECLARE_OPERATOR_NAME(rx);
+
+public:
+  using Scanner =
+      std::variant<std::unique_ptr<Common::Re2::Scanner>, std::unique_ptr<Common::Pcre::Scanner>,
+                   std::unique_ptr<Common::LiteralMatch::Scanner>>;
 
 public:
   Rx(std::string&& literal_value, bool is_not, std::string_view curr_rule_file_path)
@@ -59,32 +86,42 @@ public:
            Results& results, void* user_data) {
           const Rx* obj = reinterpret_cast<const Rx*>(user_data);
           const Scanner* scanner = &obj->scanner_;
+          std::shared_ptr<Scanner> macro_scanner;
 
-          // If there is a macro, expand it and create or reuse a scanner.
-          if (std::holds_alternative<std::unique_ptr<Wge::Common::Re2::Scanner>>(obj->scanner_) &&
-              std::get<std::unique_ptr<Wge::Common::Re2::Scanner>>(obj->scanner_).get() ==
-                  nullptr) {
-            // All the threads will try to access the macro_pcre_cache_ at the same time, so we
-            // need to
-            // lock the macro_chche_mutex_.
-            // May be we can use thread local storage to store the scanner, to avoid the lock. But
-            // the probablity of the macro expansion is very low, so we use the lock here.
-            std::lock_guard<std::mutex> lock(macro_chche_mutex_);
-
-            auto iter = macro_scanner_cache_.find(right_operand);
-            if (iter == macro_scanner_cache_.end()) {
-              // To avoid copying the macro value when we find scanner in the macro_scanner_cache_
-              // by std::string type key, we use std::string_view type key to find scanner in the
-              // macro_scanner_cache_, And store the macro value in the macro_value_cache_.
-              macro_value_cache_.emplace_front(right_operand);
-              auto macro_scanner = obj->createScanner(right_operand);
-              scanner = &(
-                  macro_scanner_cache_.emplace(macro_value_cache_.front(), std::move(macro_scanner))
-                      .first->second);
-            } else {
-              scanner = &iter->second;
+          // If there is a macro, expand it and create or reuse a bounded cached scanner.
+          if (obj->macro_)
+            [[unlikely]] {
+              RxMacroCacheKey cache_key{std::string(right_operand), obj->capture_};
+              macro_scanner_cache_.access(
+                  cache_key,
+                  [&](std::shared_ptr<Scanner>& cached) { macro_scanner = cached; },
+                  [&]() {
+                    return std::make_shared<Scanner>(obj->createScanner(right_operand));
+                  });
+              scanner = macro_scanner.get();
             }
-          }
+
+          // Fast path when capture is disabled: run zero-allocation boolean match first.
+          // Only extract the match span on the rare positive match to preserve TX:0/matched info.
+          if (!obj->capture_)
+            [[likely]] {
+              bool matched = std::visit(
+                  [&](auto&& arg) -> bool {
+                    using T = std::decay_t<decltype(arg)>;
+                    if constexpr (std::is_same_v<T, std::unique_ptr<Common::Pcre::Scanner>>) {
+                      if (t.getEngine().config().pcre_match_limit_) {
+                        arg->setMatchLimit(t.getEngine().config().pcre_match_limit_);
+                      }
+                    }
+                    return arg->match(left_operand);
+                  },
+                  *scanner);
+              if (!matched)
+                [[likely]] {
+                  results.emplace_back(false);
+                  return;
+                }
+            }
 
           std::vector<std::pair<size_t, size_t>> result;
           std::visit(
@@ -101,7 +138,12 @@ public:
 
           if (!result.empty()) {
             for (const auto& [from, to] : result) {
-              results.emplace_back(true, std::string_view{left_operand.data() + from, to - from});
+              if (from <= to && to <= left_operand.size()) {
+                results.emplace_back(true,
+                                     std::string_view{left_operand.data() + from, to - from});
+              } else {
+                results.emplace_back(true, std::string_view{});
+              }
             }
           } else {
             results.emplace_back(false);
@@ -120,7 +162,9 @@ public:
 
     if (capture != capture_) {
       capture_ = capture;
-      scanner_ = createScanner(literalValue());
+      if (!macro_) {
+        scanner_ = createScanner(literalValue());
+      }
     }
   }
 
@@ -129,11 +173,6 @@ public:
    * @return true to capture, false not to capture.
    */
   bool capture() const { return capture_; }
-
-private:
-  using Scanner =
-      std::variant<std::unique_ptr<Common::Re2::Scanner>, std::unique_ptr<Common::Pcre::Scanner>,
-                   std::unique_ptr<Common::LiteralMatch::Scanner>>;
 
 private:
   Scanner createScanner(std::string_view pattern) const {
@@ -156,9 +195,7 @@ private:
 private:
   Scanner scanner_;
   bool capture_{false};
-  static std::forward_list<std::string> macro_value_cache_;
-  static std::unordered_map<std::string_view, Scanner> macro_scanner_cache_;
-  static std::mutex macro_chche_mutex_;
+  static Common::LruCache<RxMacroCacheKey, std::shared_ptr<Scanner>, 1021> macro_scanner_cache_;
 };
 } // namespace Operator
 } // namespace Wge

@@ -151,13 +151,14 @@ int Scanner::matchCallback(unsigned int id, unsigned long long from, unsigned lo
   uint64_t real_id = scanner->hs_db_->getRealId(id);
   int cease = 0;
 
-  // Try again with the pcre
-  // Although the pcre scanner is member of the hyperscan scanner, but it is not stateful means that
-  // it is thread safe. We use it directly.
-  auto& pcre = *(scanner->pcre_);
-  auto pcre_pattern = pcre.getPattern(real_id);
+  // Try again with the pcre if the database has associated PCRE fallback patterns.
+  // Although the pcre scanner is a member of the hyperscan scanner, it is thread safe.
+  const Pcre::Pattern* pcre_pattern = nullptr;
+  if (!scanner->hs_db_->getPcrePatternList().empty())
+    [[unlikely]] { pcre_pattern = scanner->pcre_->getPattern(real_id); }
   if (pcre_pattern)
     [[unlikely]] {
+      auto& pcre = *(scanner->pcre_);
       // Format of the data to be scanned by pcre:
       // +----------------------------------+---------------------------------+
       // to - max_pcre_scan_front_len       to                 to + max_pcre_scan_back_len

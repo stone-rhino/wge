@@ -22,8 +22,7 @@
 
 namespace Wge {
 namespace Operator {
-std::forward_list<std::string> Rx::macro_value_cache_;
-std::unordered_map<std::string_view, Rx::Scanner> Rx::macro_scanner_cache_;
-std::mutex Rx::macro_chche_mutex_;
+Common::LruCache<RxMacroCacheKey, std::shared_ptr<Rx::Scanner>, 1021>
+    Rx::macro_scanner_cache_(1024);
 } // namespace Operator
 } // namespace Wge

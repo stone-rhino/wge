@@ -66,6 +66,7 @@ public:
 public:
   void add(const std::string& pattern, bool case_less, bool capture, uint64_t id);
   const Pattern* get(uint64_t id) const;
+  bool empty() const { return pattern_map_.empty(); }
   void clear() { pattern_map_.clear(); }
 
 private:
