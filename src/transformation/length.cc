@@ -20,6 +20,8 @@
  */
 #include "length.h"
 
+#include <cstring>
+
 #include "src/transformation/stream_util.h"
 
 namespace Wge {
@@ -27,16 +29,18 @@ namespace Transformation {
 std::unique_ptr<StreamState, std::function<void(StreamState*)>> Length::newStream() const {
   auto state = std::make_unique<Wge::Transformation::StreamState>();
   state->buffer_.resize(sizeof(size_t));
-  size_t* length = reinterpret_cast<size_t*>(state->buffer_.data());
-  *length = 0;
+  size_t length = 0;
+  std::memcpy(state->buffer_.data(), &length, sizeof(size_t));
   return state;
 }
 
 StreamResult Length::evaluateStream(std::string_view input, std::string& output, StreamState& state,
                                     bool end_stream) const {
-  size_t* length = reinterpret_cast<size_t*>(state.buffer_.data());
-  *length += input.size();
-  output = std::to_string(*length);
+  size_t length = 0;
+  std::memcpy(&length, state.buffer_.data(), sizeof(size_t));
+  length += input.size();
+  std::memcpy(state.buffer_.data(), &length, sizeof(size_t));
+  output = std::to_string(length);
 
   return end_stream ? StreamResult::SUCCESS : StreamResult::NEED_MORE_DATA;
 }

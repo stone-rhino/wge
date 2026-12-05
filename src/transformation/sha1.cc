@@ -54,20 +54,7 @@ bool Sha1::evaluate(std::string_view data, std::string& result) const {
 }
 
 std::unique_ptr<StreamState, std::function<void(StreamState*)>> Sha1::newStream() const {
-  auto state = std::unique_ptr<StreamState, std::function<void(StreamState*)>>(
-      new StreamState(), [](StreamState* state) {
-        boost::uuids::detail::sha1* sha1 =
-            reinterpret_cast<boost::uuids::detail::sha1*>(state->extra_state_buffer_.data());
-        sha1->~sha1();
-        delete state;
-      });
-
-  state->extra_state_buffer_.resize(sizeof(boost::uuids::detail::sha1));
-  boost::uuids::detail::sha1* sha1 =
-      reinterpret_cast<boost::uuids::detail::sha1*>(state->extra_state_buffer_.data());
-  new (sha1) boost::uuids::detail::sha1();
-
-  return state;
+  return newStreamWithExtraState<boost::uuids::detail::sha1>();
 }
 
 StreamResult Sha1::evaluateStream(std::string_view input, std::string& output, StreamState& state,

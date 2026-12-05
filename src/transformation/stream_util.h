@@ -114,7 +114,7 @@ inline StreamResult saveStreamState(StreamState& state, int cs, int act, const c
       if (state.buffer_.empty()) {
         state.buffer_.append(ts, pe);
       } else {
-        if (ts != state.ts_offset_.value_or(0) + ps) {
+        if (ts > ps) {
           state.buffer_ = state.buffer_.substr(ts - ps);
         }
       }
@@ -126,7 +126,7 @@ inline StreamResult saveStreamState(StreamState& state, int cs, int act, const c
       }
 
       state.ts_offset_ = ts - ps;
-      if (te) {
+      if (te && te >= ps) {
         state.te_offset_ = te - ps;
       }
     } else {
