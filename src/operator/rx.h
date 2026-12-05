@@ -252,8 +252,8 @@ private:
   }
 
 private:
-  Scanner scanner_;
   bool capture_{false};
+  Scanner scanner_;
   static Common::LruCache<RxMacroCacheKey, std::shared_ptr<Scanner>, 1021> macro_scanner_cache_;
 };
 } // namespace Operator
