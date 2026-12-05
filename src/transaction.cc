@@ -54,7 +54,7 @@ Transaction::Transaction(const Engine& engin, std::shared_ptr<Common::PropertySt
   }
 
   captured_.reserve(4);
-  transform_cache_.reserve(100);
+  transform_cache_.reserve(256);
 }
 
 Transaction::~Transaction() = default;
@@ -917,10 +917,43 @@ void Transaction::initCookies() const {
         std::string_view key = Common::trim(cookie.substr(0, pos));
         std::string_view value = Common::trim(cookie.substr(pos + 1));
         cookies_->emplace(key, value);
+        cookies_list_.emplace_back(key, value);
       }
       begin = end + 1;
     }
   }
+}
+
+void Transaction::initRequestHeadersList() const {
+  if (request_headers_list_.has_value())
+    [[likely]] { return; }
+
+  request_headers_list_.emplace();
+  if (!extractor_.request_header_traversal_) {
+    return;
+  }
+
+  request_headers_list_->reserve(extractor_.request_header_count_);
+  extractor_.request_header_traversal_([this](std::string_view key, std::string_view value) {
+    request_headers_list_->emplace_back(key, value);
+    return true;
+  });
+}
+
+void Transaction::initResponseHeadersList() const {
+  if (response_headers_list_.has_value())
+    [[likely]] { return; }
+
+  response_headers_list_.emplace();
+  if (!extractor_.response_header_traversal_) {
+    return;
+  }
+
+  response_headers_list_->reserve(extractor_.response_header_count_);
+  extractor_.response_header_traversal_([this](std::string_view key, std::string_view value) {
+    response_headers_list_->emplace_back(key, value);
+    return true;
+  });
 }
 
 inline std::optional<bool> Transaction::doDisruptive(const Rule& rule, const Rule* default_action) {

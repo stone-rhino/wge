@@ -119,7 +119,8 @@ public:
               return;
             }
 
-          std::vector<std::pair<size_t, size_t>> result;
+          auto& result = t.getRxMatchScratch();
+          result.clear();
           std::visit(
               [&](auto&& arg) {
                 using T = std::decay_t<decltype(arg)>;

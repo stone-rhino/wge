@@ -32,6 +32,9 @@ bool TransformBase::evaluate(Transaction& t, const Variable::VariableBase* varia
 
   // Check the cache
   std::string_view input_data_view = std::get<std::string_view>(input.variant_);
+  if (input_data_view.empty() && !transformEmpty())
+    [[unlikely]] { return false; }
+
   auto& transform_cache = t.getTransformCache();
   Transaction::TransformCacheKey cache_key(input_data_view, name());
   auto iter = transform_cache.find(cache_key);

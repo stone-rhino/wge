@@ -32,13 +32,20 @@ Scanner::Scanner(std::string_view pattern, bool case_less, bool captrue) {
   options.set_never_capture(!captrue);
   options.set_log_errors(false);
   re2_ = std::make_unique<RE2>(pattern, options);
+  if (re2_->ok()) {
+    capture_group_count_ = re2_->NumberOfCapturingGroups();
+  }
 }
 
 void Scanner::match(std::string_view subject,
                     std::vector<std::pair<size_t, size_t>>& result) const {
   assert(re2_->ok());
+  // Run fast earliest-match DFA check first to avoid BitState/submatch overhead on non-matches.
+  if (!re2_->Match(subject, 0, subject.size(), RE2::UNANCHORED, nullptr, 0))
+    [[likely]] { return; }
+
   constexpr size_t kStackSubmatchCount = 16;
-  const size_t submatch_count = static_cast<size_t>(re2_->NumberOfCapturingGroups()) + 1;
+  const size_t submatch_count = static_cast<size_t>(capture_group_count_) + 1;
   re2::StringPiece stack_submatch[kStackSubmatchCount];
   std::vector<re2::StringPiece> heap_submatch;
   re2::StringPiece* submatch = stack_submatch;
@@ -52,7 +59,7 @@ void Scanner::match(std::string_view subject,
                              static_cast<int>(submatch_count));
 
   if (matched)
-    [[unlikely]] {
+    [[likely]] {
       result.reserve(result.size() + submatch_count);
       for (size_t i = 0; i < submatch_count; ++i) {
         size_t from = submatch[i].data() ? (submatch[i].data() - subject.data()) : 0;

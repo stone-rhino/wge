@@ -43,6 +43,7 @@ public:
 
 private:
   std::unique_ptr<RE2> re2_;
+  int capture_group_count_{0};
 };
 } // namespace Re2
 } // namespace Common

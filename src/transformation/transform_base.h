@@ -89,6 +89,11 @@ protected:
    * @return true if the transformation needs to be converted to int, otherwise false.
    */
   virtual bool convertToInt() const { return false; }
+
+  /**
+   * Whether this transformation can produce output for an empty string input.
+   */
+  virtual bool transformEmpty() const { return false; }
 };
 } // namespace Transformation
 } // namespace Wge

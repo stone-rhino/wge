@@ -299,6 +299,19 @@ public:
     initCookies();
     return *cookies_;
   }
+  const std::vector<std::pair<std::string_view, std::string_view>>& getCookiesList() const {
+    initCookies();
+    return cookies_list_;
+  }
+  const std::vector<std::pair<std::string_view, std::string_view>>& getRequestHeadersList() const {
+    initRequestHeadersList();
+    return *request_headers_list_;
+  }
+  const std::vector<std::pair<std::string_view, std::string_view>>& getResponseHeadersList() const {
+    initResponseHeadersList();
+    return *response_headers_list_;
+  }
+  std::vector<std::pair<size_t, size_t>>& getRxMatchScratch() { return rx_match_scratch_; }
 
   // Current evaluation state
 public:
@@ -796,6 +809,8 @@ private:
                                                      const std::string& key) const;
   inline size_t getOrCreateLocalVariableIndex(const std::string& ns, const std::string& key);
   void initCookies() const;
+  void initRequestHeadersList() const;
+  void initResponseHeadersList() const;
   inline std::optional<bool> doDisruptive(const Rule& rule, const Rule* default_action);
 
   // Http transaction data
@@ -813,6 +828,12 @@ private:
   Common::Ragel::Json body_json_;
   std::string req_body_error_msg_;
   mutable std::optional<std::unordered_multimap<std::string_view, std::string_view>> cookies_;
+  mutable std::vector<std::pair<std::string_view, std::string_view>> cookies_list_;
+  mutable std::optional<std::vector<std::pair<std::string_view, std::string_view>>>
+      request_headers_list_;
+  mutable std::optional<std::vector<std::pair<std::string_view, std::string_view>>>
+      response_headers_list_;
+  std::vector<std::pair<size_t, size_t>> rx_match_scratch_;
 
   // Current evaluation state
 private:
