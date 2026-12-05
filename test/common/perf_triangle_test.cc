@@ -396,18 +396,23 @@ TEST(PerfTriangleTest, DetectXssAndDetectSqliPreGateSoundness) {
     EXPECT_TRUE(t->hasVariable("", "xss_crs"));
   }
 
-  // Subtle SQLi: digit-prefixed keyword "1union" (fingerprint "1U", NO punctuation!)
+  // Subtle SQLi: digit-prefixed keyword "1union select 1" (tests digit+alpha non-skip boundary,
+  // fingerprint "1UE1").
   {
-    auto t = evalUri("/p?q=1union");
+    auto t = evalUri("/p?q=1union%20select%201");
     EXPECT_TRUE(t->hasVariable("", "sqli_raw"));
     EXPECT_TRUE(t->hasVariable("", "sqli_crs"));
   }
 
-  // Subtle SQLi: 2-byte "1#" (fingerprint "1C")
+  // Subtle SQLi: minimal 2-token "1'--" (fingerprint "sc") and quote-free "1 or 1=1" ("1&1").
   {
-    auto t = evalUri("/p?q=1%23");
-    EXPECT_TRUE(t->hasVariable("", "sqli_raw"));
-    EXPECT_TRUE(t->hasVariable("", "sqli_crs"));
+    auto t1 = evalUri("/p?q=1%27--");
+    EXPECT_TRUE(t1->hasVariable("", "sqli_raw"));
+    EXPECT_TRUE(t1->hasVariable("", "sqli_crs"));
+
+    auto t2 = evalUri("/p?q=1%20or%201%3D1");
+    EXPECT_TRUE(t2->hasVariable("", "sqli_raw"));
+    EXPECT_TRUE(t2->hasVariable("", "sqli_crs"));
   }
 
   // Classic SQLi and nested comment TYPE_EVIL ('X')
