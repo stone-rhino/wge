@@ -86,6 +86,14 @@ struct ByteMask256 {
 
   inline bool isPureAscii() const { return (bits[2] | bits[3]) == 0; }
 
+  // Exact bitset image under ASCII t:lowercase ('A'..'Z' -> 'a'..'z').
+  inline ByteMask256 foldAsciiUpperToLower() const {
+    constexpr uint64_t kUpperMask = 0x0000000007FFFFFEULL; // ASCII 65..90 -> bits 1..26 of bits[1]
+    ByteMask256 out = *this;
+    out.bits[1] = (bits[1] & ~kUpperMask) | ((bits[1] & kUpperMask) << 32);
+    return out;
+  }
+
   inline int popcount() const {
     return std::popcount(bits[0]) + std::popcount(bits[1]) + std::popcount(bits[2]) +
            std::popcount(bits[3]);
@@ -98,9 +106,21 @@ struct ByteMask256 {
         (1ULL << ' ') | (1ULL << '-') | (1ULL << '.') | (1ULL << '/') | (1ULL << '=');
     constexpr uint64_t kLowerAlphaMask = 0x07FFFFFE00000000ULL; // 'a'-'z' (97..122 -> 33..58)
     constexpr uint64_t kUpperAlphaMask = 0x0000000007FFFFFEULL; // 'A'-'Z' (65..90 -> 1..26)
+    // Frequent English/HTTP letters (e,t,a,o,i,n,s,r,h,l) occur in most headers/URIs; penalize
+    // them so compile-time prefilters prefer rarer letters (q,z,x,j,k,v,w,y,f,b,g,p,c,m,u,d).
+    constexpr uint64_t kFrequentLowerMask =
+        (1ULL << ('e' - 64)) | (1ULL << ('t' - 64)) | (1ULL << ('a' - 64)) |
+        (1ULL << ('o' - 64)) | (1ULL << ('i' - 64)) | (1ULL << ('n' - 64)) |
+        (1ULL << ('s' - 64)) | (1ULL << ('r' - 64)) | (1ULL << ('h' - 64)) |
+        (1ULL << ('l' - 64));
+    constexpr uint64_t kMediumLowerMask =
+        (1ULL << ('d' - 64)) | (1ULL << ('c' - 64)) | (1ULL << ('u' - 64)) |
+        (1ULL << ('m' - 64)) | (1ULL << ('p' - 64)) | (1ULL << ('g' - 64));
     // Non-ASCII bytes rarely appear in ASCII HTTP traffic, so count them as minimal weight.
     int score = std::popcount(bits[0]) + std::popcount(bits[1]) + (isPureAscii() ? 0 : 1);
     score += 6 * std::popcount(bits[1] & kLowerAlphaMask);
+    score += 4 * std::popcount(bits[1] & kFrequentLowerMask);
+    score += 2 * std::popcount(bits[1] & kMediumLowerMask);
     score += 3 * std::popcount(bits[1] & kUpperAlphaMask);
     score += 3 * std::popcount(bits[0] & kDigitsMask);
     score += 2 * std::popcount(bits[0] & kCommonPunct0);
@@ -111,7 +131,32 @@ struct ByteMask256 {
     uint64_t w0 = 0, w1 = 0, w2 = 0, w3 = 0;
     const uint8_t* p = reinterpret_cast<const uint8_t*>(s.data());
     const size_t n = s.size();
-    for (size_t i = 0; i < n; ++i) {
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+      uint64_t chunk;
+      ::memcpy(&chunk, p + i, sizeof(chunk));
+      if ((chunk & 0x8080808080808080ULL) == 0)
+        [[likely]] {
+          for (int k = 0; k < 8; ++k) {
+            const uint8_t b = static_cast<uint8_t>(chunk >> (k * 8));
+            const uint64_t bit = 1ULL << (b & 63);
+            const uint64_t hi = -static_cast<uint64_t>(b >> 6);
+            w1 |= bit & hi;
+            w0 |= bit & ~hi;
+          }
+          continue;
+        }
+      for (int k = 0; k < 8; ++k) {
+        const uint8_t b = p[i + k];
+        const uint64_t bit = 1ULL << (b & 63);
+        const uint8_t q = b >> 6;
+        w0 |= (q == 0) ? bit : 0ULL;
+        w1 |= (q == 1) ? bit : 0ULL;
+        w2 |= (q == 2) ? bit : 0ULL;
+        w3 |= (q == 3) ? bit : 0ULL;
+      }
+    }
+    for (; i < n; ++i) {
       const uint8_t b = p[i];
       const uint64_t bit = 1ULL << (b & 63);
       const uint8_t q = b >> 6;
@@ -163,6 +208,8 @@ public:
   }
 
   inline size_t minLen() const { return min_len_; }
+  inline uint8_t maskCount() const { return mask_count_; }
+  inline const ByteMask256& reqMask(uint8_t idx) const { return req_masks_[idx]; }
   inline bool hasPrefilter() const {
     return min_len_ > 0 || mask_count_ > 0 || !req_lit_.empty();
   }
@@ -196,6 +243,18 @@ public:
       }
     }
 
+    return true;
+  }
+
+  inline bool mightMatchUnion(size_t max_len, const ByteMask256& union_mask) const {
+    if (max_len < min_len_) {
+      return false;
+    }
+    for (uint8_t i = 0; i < mask_count_; ++i) {
+      if (!req_masks_[i].intersects(union_mask)) {
+        return false;
+      }
+    }
     return true;
   }
 
@@ -285,8 +344,27 @@ private:
     const char* p = lower_needle.data();
     const unsigned char first = static_cast<unsigned char>(p[0]);
     const size_t limit = n - m;
-    for (size_t i = 0; i <= limit; ++i) {
-      if (asciiToLower(static_cast<unsigned char>(h[i])) == first) {
+    if (first >= 'a' && first <= 'z') {
+      for (size_t i = 0; i <= limit; ++i) {
+        if ((static_cast<unsigned char>(h[i]) | 0x20U) == first) {
+          size_t j = 1;
+          while (j < m && asciiToLower(static_cast<unsigned char>(h[i + j])) ==
+                              static_cast<unsigned char>(p[j])) {
+            ++j;
+          }
+          if (j == m) {
+            return true;
+          }
+        }
+      }
+    } else {
+      size_t i = 0;
+      while (i <= limit) {
+        const void* found = ::memchr(h + i, first, limit - i + 1);
+        if (!found) {
+          return false;
+        }
+        i = static_cast<size_t>(static_cast<const char*>(found) - h);
         size_t j = 1;
         while (j < m && asciiToLower(static_cast<unsigned char>(h[i + j])) ==
                             static_cast<unsigned char>(p[j])) {
@@ -295,6 +373,7 @@ private:
         if (j == m) {
           return true;
         }
+        ++i;
       }
     }
     return false;

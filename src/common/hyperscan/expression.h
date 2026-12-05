@@ -110,7 +110,11 @@ public:
   const unsigned int* flagsRawData() { return flags_.data(); }
   const unsigned int* idsRawData() { return ids_.data(); }
 
-  uint64_t getRealId(unsigned int id) const;
+  inline uint64_t getRealId(unsigned int id) const {
+    if (id < real_ids_.size())
+      [[likely]] { return real_ids_[id]; }
+    return static_cast<uint64_t>(-1);
+  }
   const Pcre::PatternList& getPcrePatternList() const { return pcre_pattern_list_; }
 
   /**

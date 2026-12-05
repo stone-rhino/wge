@@ -233,6 +233,24 @@ public:
    */
   bool capture() const { return capture_; }
 
+  /**
+   * Access the compile-time regex prefilter for RE2/PCRE2 scanners, or nullptr for literal/macro.
+   */
+  const Common::RegexPrefilter* prefilter() const {
+    if (macro_) {
+      return nullptr;
+    }
+    if (scanner_.index() == 0 && std::get<0>(scanner_)) {
+      return &std::get<0>(scanner_)->prefilter();
+    }
+    if (scanner_.index() == 1 && std::get<1>(scanner_)) {
+      return &std::get<1>(scanner_)->prefilter();
+    }
+    return nullptr;
+  }
+
+  bool isLiteralScanner() const { return !macro_ && scanner_.index() == 2; }
+
 private:
   Scanner createScanner(std::string_view pattern) const {
     Scanner scanner;

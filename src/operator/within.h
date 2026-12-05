@@ -20,6 +20,8 @@
  */
 #pragma once
 
+#include <cstring>
+
 #include "operator_base.h"
 
 #include "../common/evaluate_result.h"
@@ -221,8 +223,27 @@ private:
     const char* p = lower_needle.data();
     const unsigned char first = static_cast<unsigned char>(p[0]);
     const size_t limit = n - m;
-    for (size_t i = 0; i <= limit; ++i) {
-      if (Common::asciiToLower(static_cast<unsigned char>(h[i])) == first) {
+    if (first >= 'a' && first <= 'z') {
+      for (size_t i = 0; i <= limit; ++i) {
+        if ((static_cast<unsigned char>(h[i]) | 0x20U) == first) {
+          size_t j = 1;
+          while (j < m && Common::asciiToLower(static_cast<unsigned char>(h[i + j])) ==
+                              static_cast<unsigned char>(p[j])) {
+            ++j;
+          }
+          if (j == m) {
+            return i;
+          }
+        }
+      }
+    } else {
+      size_t i = 0;
+      while (i <= limit) {
+        const void* found = ::memchr(h + i, first, limit - i + 1);
+        if (!found) {
+          return std::string_view::npos;
+        }
+        i = static_cast<size_t>(static_cast<const char*>(found) - h);
         size_t j = 1;
         while (j < m && Common::asciiToLower(static_cast<unsigned char>(h[i + j])) ==
                             static_cast<unsigned char>(p[j])) {
@@ -231,6 +252,7 @@ private:
         if (j == m) {
           return i;
         }
+        ++i;
       }
     }
     return std::string_view::npos;

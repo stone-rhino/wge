@@ -58,13 +58,14 @@ void Scanner::blockScan(std::string_view data, ScanMode mode, Scratch::MatchCall
     std::swap(worker_scratch_->match_cb_user_data_, user_data);
   }
 
-  if (!data.empty())
+  if (!data.empty() && data.length() <= std::numeric_limits<unsigned int>::max())
     [[likely]] {
       worker_scratch_->curr_match_data_ = data;
       hs_error_t err;
       if (mode == ScanMode::Normal)
         [[likely]] {
-          err = ::hs_scan(hs_db_->blockNative(), data.data(), data.length(), 0,
+          err = ::hs_scan(hs_db_->blockNative(), data.data(),
+                          static_cast<unsigned int>(data.length()), 0,
                           worker_scratch_->block_scratch_, matchCallback,
                           const_cast<Scanner*>(this));
           if (err != HS_SUCCESS && err != HS_SCAN_TERMINATED)
@@ -73,7 +74,8 @@ void Scanner::blockScan(std::string_view data, ScanMode mode, Scratch::MatchCall
       else {
         GreedyMatchCache greedy_match_cache;
         greedy_match_cache.reserve(64);
-        err = ::hs_scan(hs_db_->blockNative(), data.data(), data.length(), 0,
+        err = ::hs_scan(hs_db_->blockNative(), data.data(),
+                        static_cast<unsigned int>(data.length()), 0,
                         worker_scratch_->block_scratch_, greedyMatchCallback, &greedy_match_cache);
         if (err != HS_SUCCESS && err != HS_SCAN_TERMINATED)
           [[unlikely]] { WGE_LOG_ERROR("block mode hs_scan error"); }
