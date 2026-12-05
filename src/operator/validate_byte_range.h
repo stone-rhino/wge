@@ -21,6 +21,7 @@
 #pragma once
 
 #include <bitset>
+#include <charconv>
 
 #include "operator_base.h"
 
@@ -37,33 +38,38 @@ public:
 
     // Fill the byte range.
     for (auto& token : tokens) {
-      // Trim left space
-      size_t left_space_count = 0;
-      for (auto c : token) {
-        if (c != ' ') {
-          break;
+      auto trimSpaces = [](std::string_view sv) {
+        while (!sv.empty() && sv.front() == ' ') {
+          sv.remove_prefix(1);
         }
-        ++left_space_count;
+        while (!sv.empty() && sv.back() == ' ') {
+          sv.remove_suffix(1);
+        }
+        return sv;
+      };
+      token = trimSpaces(token);
+      if (token.empty()) {
+        continue;
       }
-      token.remove_prefix(left_space_count);
 
       auto pos = token.find('-');
       if (pos != std::string_view::npos) {
-        std::string_view start, end;
-        start = token.substr(0, pos);
-        end = token.substr(pos + 1);
+        std::string_view start = trimSpaces(token.substr(0, pos));
+        std::string_view end = trimSpaces(token.substr(pos + 1));
         uint32_t start_value = 0, end_value = 0;
-        std::from_chars(start.data(), start.data() + start.size(), start_value);
-        std::from_chars(end.data(), end.data() + end.size(), end_value);
-        if (start_value < byte_range_.size() && end_value < byte_range_.size()) {
+        auto [p1, ec1] = std::from_chars(start.data(), start.data() + start.size(), start_value);
+        auto [p2, ec2] = std::from_chars(end.data(), end.data() + end.size(), end_value);
+        if (ec1 == std::errc{} && p1 == start.data() + start.size() && ec2 == std::errc{} &&
+            p2 == end.data() + end.size() && start_value <= end_value &&
+            end_value < byte_range_.size()) {
           for (uint32_t i = start_value; i <= end_value; ++i) {
             byte_range_.set(i);
           }
         }
       } else {
         uint32_t value = 0;
-        std::from_chars(token.data(), token.data() + token.size(), value);
-        if (value < byte_range_.size()) {
+        auto [p1, ec1] = std::from_chars(token.data(), token.data() + token.size(), value);
+        if (ec1 == std::errc{} && p1 == token.data() + token.size() && value < byte_range_.size()) {
           byte_range_.set(value);
         }
       }

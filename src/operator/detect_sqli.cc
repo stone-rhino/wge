@@ -32,8 +32,8 @@ void DetectSqli::evaluate(Transaction& t, const Common::Variant& operand, Result
       [](Transaction& t, std::string_view left_operand, std::string_view right_operand,
          Results& results, void*) {
         char fingerprint[8] = {0};
-        bool is_sqli =
-            libinjection_sqli(left_operand.data(), left_operand.size(), fingerprint) != 0;
+        const char* data = left_operand.empty() ? "" : left_operand.data();
+        bool is_sqli = libinjection_sqli(data, left_operand.size(), fingerprint) != 0;
 
         if (is_sqli)
           [[unlikely]] {

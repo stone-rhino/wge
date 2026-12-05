@@ -20,6 +20,8 @@
  */
 #pragma once
 
+#include <cctype>
+
 #include "operator_base.h"
 
 namespace Wge {
@@ -57,7 +59,8 @@ public:
                 return;
               }
 
-              if (!::isxdigit(left_operand[i + 1]) || !::isxdigit(left_operand[i + 2])) {
+              if (!std::isxdigit(static_cast<unsigned char>(left_operand[i + 1])) ||
+                  !std::isxdigit(static_cast<unsigned char>(left_operand[i + 2]))) {
                 results.emplace_back(true);
                 return;
               }

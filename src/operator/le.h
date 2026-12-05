@@ -46,7 +46,7 @@ public:
   }
 
 private:
-  int64_t right_value_;
+  int64_t right_value_{0};
 };
 } // namespace Operator
 } // namespace Wge

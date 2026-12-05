@@ -29,7 +29,8 @@ void DetectXSS::evaluate(Transaction& t, const Common::Variant& operand, Results
       t, operand, "", results,
       [](Transaction& t, std::string_view left_operand, std::string_view right_operand,
          Results& results, void*) {
-        bool is_xss = libinjection_xss(left_operand.data(), left_operand.size()) != 0;
+        const char* data = left_operand.empty() ? "" : left_operand.data();
+        bool is_xss = libinjection_xss(data, left_operand.size()) != 0;
         results.emplace_back(is_xss, left_operand);
       });
 }

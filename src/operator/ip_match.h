@@ -46,21 +46,22 @@ public:
     auto pos = literal_value_.find('/');
     if (pos == std::string::npos) {
       if (literal_value_.find(':') == std::string::npos) {
-        ::inet_pton(AF_INET, literal_value_.c_str(), &ipv4_);
+        valid_ip_ = ::inet_pton(AF_INET, literal_value_.c_str(), &ipv4_) == 1;
       } else {
-        ipv6_ = std::make_optional<std::array<uint32_t, 4>>();
-        ::inet_pton(AF_INET6, literal_value_.c_str(), &ipv6_);
+        ipv6_.emplace();
+        valid_ip_ = ::inet_pton(AF_INET6, literal_value_.c_str(), ipv6_->data()) == 1;
       }
     } else {
+      int raw_mask = ::atoi(literal_value_.substr(pos + 1).c_str());
+      uint32_t clamped_mask = raw_mask < 0 ? 0u : static_cast<uint32_t>(raw_mask);
       if (literal_value_.find(':') == std::string::npos) {
-        ::inet_pton(AF_INET, literal_value_.substr(0, pos).c_str(), &ipv4_);
-        mask_ = ::atoi(literal_value_.substr(pos + 1).c_str());
-        mask_ = mask_ > 32 ? 32 : mask_;
+        valid_ip_ = ::inet_pton(AF_INET, literal_value_.substr(0, pos).c_str(), &ipv4_) == 1;
+        mask_ = clamped_mask > 32 ? 32 : clamped_mask;
       } else {
-        ipv6_ = std::make_optional<std::array<uint32_t, 4>>();
-        ::inet_pton(AF_INET6, literal_value_.substr(0, pos).c_str(), &ipv6_);
-        mask_ = ::atoi(literal_value_.substr(pos + 1).c_str());
-        mask_ = mask_ > 128 ? 128 : mask_;
+        ipv6_.emplace();
+        valid_ip_ =
+            ::inet_pton(AF_INET6, literal_value_.substr(0, pos).c_str(), ipv6_->data()) == 1;
+        mask_ = clamped_mask > 128 ? 128 : clamped_mask;
       }
     }
   }
@@ -88,18 +89,28 @@ public:
           if (!obj->mask_.has_value()) {
             results.emplace_back(left_operand == right_operand);
           } else {
+            if (!obj->valid_ip_) {
+              results.emplace_back(false);
+              return;
+            }
+
             // Copy the operand to a null-terminated string for inet_pton
             std::string ip(left_operand.data(), left_operand.size());
 
             if (!obj->ipv6_.has_value()) {
-              uint32_t ip_value;
-              ::inet_pton(AF_INET, ip.data(), &ip_value);
+              uint32_t ip_value = 0;
+              if (::inet_pton(AF_INET, ip.c_str(), &ip_value) != 1) {
+                results.emplace_back(false);
+                return;
+              }
               results.emplace_back(applyMask4(ip_value, obj->mask_.value()) ==
                                    applyMask4(obj->ipv4_, obj->mask_.value()));
             } else {
-              std::array<uint32_t, 4> ip_value;
-              const uint32_t* tt = ip_value.data();
-              ::inet_pton(AF_INET6, ip.data(), ip_value.data());
+              std::array<uint32_t, 4> ip_value{};
+              if (::inet_pton(AF_INET6, ip.c_str(), ip_value.data()) != 1) {
+                results.emplace_back(false);
+                return;
+              }
               results.emplace_back(applyMask6(ip_value, obj->mask_.value()) ==
                                    applyMask6(obj->ipv6_.value(), obj->mask_.value()));
             }
@@ -110,7 +121,10 @@ public:
 
 private:
   static uint32_t applyMask4(uint32_t ip, uint32_t mask) {
-    return ip & htonl(0xFFFFFFFF << (32 - mask));
+    if (mask == 0) {
+      return 0;
+    }
+    return ip & htonl(0xFFFFFFFFu << (32 - mask));
   }
 
   static std::array<uint32_t, 4> applyMask6(const std::array<uint32_t, 4>& ip, uint32_t mask) {
@@ -121,10 +135,14 @@ private:
     for (size_t i = 0; i < 4; ++i) {
       if (i < full_blocks) {
         // Full mask
-        masked_ip[i] &= 0xFFFFFFFF;
+        masked_ip[i] &= 0xFFFFFFFFu;
       } else if (i == full_blocks) {
         // Partial mask
-        masked_ip[i] &= htonl(0xFFFFFFFF << (32 - remaining_bits));
+        if (remaining_bits == 0) {
+          masked_ip[i] = 0;
+        } else {
+          masked_ip[i] &= htonl(0xFFFFFFFFu << (32 - remaining_bits));
+        }
       } else {
         // No mask
         masked_ip[i] = 0;
@@ -135,9 +153,10 @@ private:
   };
 
 private:
-  uint32_t ipv4_;
+  uint32_t ipv4_{0};
   std::optional<std::array<uint32_t, 4>> ipv6_;
   std::optional<uint32_t> mask_;
+  bool valid_ip_{false};
 };
 } // namespace Operator
 } // namespace Wge
