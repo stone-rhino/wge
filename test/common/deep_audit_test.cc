@@ -19,6 +19,7 @@
  * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
  */
 #include <algorithm>
+#include <cstdint>
 #include <forward_list>
 #include <list>
 #include <string>
@@ -168,7 +169,7 @@ TEST(DeepAuditRagelTest, JsonEscapedBackslashScientificAndStreamError) {
     // Verify streaming mode across small chunk sizes too.
     for (size_t step : {size_t{1}, size_t{2}, size_t{5}, input.size()}) {
       auto state = Common::Ragel::Json::newStream();
-      std::unordered_map<std::string, std::string> collected;
+      std::unordered_map<uint32_t, std::pair<std::string, std::string>> by_index;
       for (size_t pos = 0; pos < input.size();) {
         size_t chunk = std::min(step, input.size() - pos);
         std::unordered_multimap<std::string_view, std::string_view> kv_map;
@@ -177,9 +178,15 @@ TEST(DeepAuditRagelTest, JsonEscapedBackslashScientificAndStreamError) {
                                                     *state, pos + chunk >= input.size());
         EXPECT_NE(res, Transformation::StreamResult::INVALID_INPUT);
         for (const auto& pair : kv_linked) {
-          collected[std::string(pair.key_)] = std::string(pair.value_);
+          auto& entry = by_index[pair.index_];
+          entry.first.append(pair.key_);
+          entry.second.append(pair.value_);
         }
         pos += chunk;
+      }
+      std::unordered_map<std::string, std::string> collected;
+      for (const auto& [idx, entry] : by_index) {
+        collected[entry.first] = entry.second;
       }
       EXPECT_EQ(collected["a"], "\\");
       EXPECT_EQ(collected["b"], "evil_payload");
@@ -201,7 +208,7 @@ TEST(DeepAuditRagelTest, JsonEscapedBackslashScientificAndStreamError) {
     EXPECT_EQ(kv.find("after")->second, "attack");
 
     auto state = Common::Ragel::Json::newStream();
-    std::unordered_map<std::string, std::string> collected;
+    std::unordered_map<uint32_t, std::pair<std::string, std::string>> by_index;
     for (size_t pos = 0; pos < input.size(); pos += 3) {
       size_t chunk = std::min<size_t>(3, input.size() - pos);
       std::unordered_multimap<std::string_view, std::string_view> kv_map;
@@ -210,8 +217,14 @@ TEST(DeepAuditRagelTest, JsonEscapedBackslashScientificAndStreamError) {
                                                   *state, pos + chunk >= input.size());
       EXPECT_NE(res, Transformation::StreamResult::INVALID_INPUT);
       for (const auto& pair : kv_linked) {
-        collected[std::string(pair.key_)] = std::string(pair.value_);
+        auto& entry = by_index[pair.index_];
+        entry.first.append(pair.key_);
+        entry.second.append(pair.value_);
       }
+    }
+    std::unordered_map<std::string, std::string> collected;
+    for (const auto& [idx, entry] : by_index) {
+      collected[entry.first] = entry.second;
     }
     EXPECT_EQ(collected["n1"], "");
     EXPECT_EQ(collected["n2"], "");
@@ -453,7 +466,7 @@ TEST(DeepAuditParserTest, UpdateActionMsgDoesNotCorruptOtherRulesMsgIndex) {
 TEST(DeepAuditCoreTest, MultiMacroPreventsSecondOrderExpansion) {
   const std::string directive = R"(
     SecRuleEngine On
-    SecRule ARGS:a "@rx ." "id:1,phase:1,pass,setvar:tx.secret=TOPSECRET,setvar:'tx.out=%{ARGS.a}-%{tx.secret}'"
+    SecRule ARGS:a "@rx ." "id:1,phase:1,pass,setvar:tx.secret=TOPSECRET,setvar:'tx.out=%{ARGS.a}_%{tx.secret}'"
   )";
   Engine engine(spdlog::level::off);
   auto res = engine.load(directive);
@@ -467,7 +480,7 @@ TEST(DeepAuditCoreTest, MultiMacroPreventsSecondOrderExpansion) {
 
   const auto& out_var = tx->getVariable("", "out");
   ASSERT_TRUE(IS_STRING_VIEW_VARIANT(out_var));
-  EXPECT_EQ(std::get<std::string_view>(out_var), "%{tx.secret}-TOPSECRET");
+  EXPECT_EQ(std::get<std::string_view>(out_var), "%{tx.secret}_TOPSECRET");
 }
 
 TEST(DeepAuditCoreTest, SetVarEmptyMacroAndRequestHeadersMacroSubName) {
