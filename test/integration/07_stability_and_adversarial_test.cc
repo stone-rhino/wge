@@ -358,7 +358,7 @@ TEST(StabilityAndAdversarialTest, RedosPcreMatchLimitAndEvaluationBudgetGuardrai
       SecRuleEngine On
       SecPcreMatchLimit 1000
       SecRule ARGS:q "@rx ^(a+)+(?=b)$" "id:7301,phase:1,pass,t:none,setvar:tx.redos_hit=1"
-      SecRule ARGS:q "@rx (a+)+\1b" "id:7302,phase:1,pass,t:none,setvar:tx.redos_hit2=1")SECLANG";
+      SecRule ARGS:q "@rx (a+)+\1b" "id:7302,phase:1,pass,capture,t:none,setvar:tx.redos_hit2=1")SECLANG";
 
   Engine redos_engine(spdlog::level::off);
   ASSERT_TRUE(redos_engine.load(redos_rules).has_value());
@@ -483,7 +483,8 @@ TEST(StabilityAndAdversarialTest, ConcurrentHotReloadAdversarialTrafficAndStorag
 
         const int mode = (iter + w) % 3;
         if (mode == 0) {
-          lease->processUri("/adv/json?id=" + std::to_string(iter), "POST", "1.1");
+          const std::string json_uri = "/adv/json?id=" + std::to_string(iter);
+          lease->processUri(json_uri, "POST", "1.1");
           lease->processRequestHeaders(json_hp.findFn(), json_hp.traversalFn(),
                                        json_hp.headers.size());
           (void)lease->processRequestBody(deep_json);
@@ -494,7 +495,8 @@ TEST(StabilityAndAdversarialTest, ConcurrentHotReloadAdversarialTrafficAndStorag
           (void)lease->processRequestBody(nul_body);
           EXPECT_TRUE(lease->hasVariable("", "ver"));
         } else {
-          lease->processUri("/adv/clean?page=" + std::to_string(iter % 10), "GET", "1.1");
+          const std::string clean_uri = "/adv/clean?page=" + std::to_string(iter % 10);
+          lease->processUri(clean_uri, "GET", "1.1");
           lease->processRequestHeaders(nullptr, nullptr, 0);
           (void)lease->processRequestBody("");
         }
