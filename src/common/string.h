@@ -20,11 +20,29 @@
  */
 #pragma once
 
+#include <cctype>
 #include <string_view>
 #include <vector>
 
 namespace Wge {
 namespace Common {
+inline unsigned char asciiToLower(unsigned char c) {
+  return (c >= 'A' && c <= 'Z') ? static_cast<unsigned char>(c + ('a' - 'A')) : c;
+}
+
+inline bool startsWithCaseInsensitive(std::string_view str, std::string_view prefix) {
+  if (str.size() < prefix.size()) {
+    return false;
+  }
+  for (size_t i = 0; i < prefix.size(); ++i) {
+    if (asciiToLower(static_cast<unsigned char>(str[i])) !=
+        asciiToLower(static_cast<unsigned char>(prefix[i]))) {
+      return false;
+    }
+  }
+  return true;
+}
+
 static std::vector<std::string_view> SplitTokens(std::string_view value, char delimiter = ' ') {
   std::vector<std::string_view> tokens;
   size_t pos = 0;

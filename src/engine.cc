@@ -131,7 +131,7 @@ void Engine::findRuleByTag(
   for (auto rule : rules) {
     auto phase = rule->phase();
     assert(phase >= 1 && phase <= PHASE_TOTAL);
-    if (phase >= 1 || phase <= PHASE_TOTAL) {
+    if (phase >= 1 && phase <= PHASE_TOTAL) {
       rule_set[phase - 1].emplace(rule);
     }
   }

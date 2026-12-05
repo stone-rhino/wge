@@ -421,20 +421,20 @@ private:
     // 5 - NOTICE
     // 6 - INFO
     // 7 - DEBUG
-    Severity severity_;
+    Severity severity_{Severity::DEBUG};
 
     // Specifies the relative accuracy level of the rule related to false positives/negatives. The
     // value is a string based on a numeric scale (1-9 where 9 is very strong and 1 has many false
     // positives).
-    uint8_t accuracy_;
+    uint8_t accuracy_{0};
 
     // Specifies the relative maturity level of the rule related to the length of time a rule has
     // been public and the amount of testing it has received. The value is a string based on a
     // numeric scale (1-9 where 9 is extensively tested and 1 is a brand new experimental rule).
-    uint8_t maturity_;
+    uint8_t maturity_{0};
 
     // The line number of the rule in the configuration file.
-    int line_;
+    int line_{0};
 
     // The file path of the rule.
     std::string_view file_path_;

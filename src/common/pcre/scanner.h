@@ -20,7 +20,9 @@
  */
 #pragma once
 
+#include <atomic>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -59,7 +61,8 @@ public:
 
 private:
   std::unique_ptr<Pattern> pattern_;
-  void* match_context_{nullptr};
+  std::atomic<void*> match_context_{nullptr};
+  std::mutex match_context_mutex_;
   const PatternList* pattern_list_{nullptr};
 
   // The scratch pool and per thread scratch space for pcre.

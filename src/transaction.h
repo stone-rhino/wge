@@ -76,8 +76,8 @@ public:
   struct ConnectionInfo {
     std::string_view downstream_ip_;
     std::string_view upstream_ip_;
-    short downstream_port_;
-    short upstream_port_;
+    short downstream_port_{0};
+    short upstream_port_{0};
   };
 
   // The request line info
@@ -762,10 +762,10 @@ private:
 
 private:
   mutable std::optional<std::string> unique_id_;
-  LogCallback log_callback_;
-  void* log_user_data_;
-  AdditionalCondCallback additional_cond_;
-  void* additional_cond_user_data_;
+  LogCallback log_callback_{nullptr};
+  void* log_user_data_{nullptr};
+  AdditionalCondCallback additional_cond_{nullptr};
+  void* additional_cond_user_data_{nullptr};
   std::forward_list<std::string> string_pool_;
   std::shared_ptr<Common::PropertyStore> property_store_;
 };

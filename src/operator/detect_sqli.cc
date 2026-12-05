@@ -31,11 +31,17 @@ void DetectSqli::evaluate(Transaction& t, const Common::Variant& operand, Result
       t, operand, "", results,
       [](Transaction& t, std::string_view left_operand, std::string_view right_operand,
          Results& results, void*) {
-        char fingerprint[8];
+        char fingerprint[8] = {0};
         bool is_sqli =
             libinjection_sqli(left_operand.data(), left_operand.size(), fingerprint) != 0;
 
-        results.emplace_back(is_sqli, t.internString({fingerprint, sizeof(fingerprint)}));
+        if (is_sqli)
+          [[unlikely]] {
+            results.emplace_back(true, t.internString(std::string(fingerprint)));
+          }
+        else {
+          results.emplace_back(false);
+        }
       });
 }
 } // namespace Operator

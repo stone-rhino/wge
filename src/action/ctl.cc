@@ -79,7 +79,7 @@ void Ctl::initRules(const Engine& engin) {
     if (rule) {
       const int phase = rule->phase();
       assert(phase >= 1 && phase <= PHASE_TOTAL);
-      if (phase >= 1 || phase <= PHASE_TOTAL) {
+      if (phase >= 1 && phase <= PHASE_TOTAL) {
         rules_[phase - 1].emplace(rule);
       }
     }
@@ -91,7 +91,7 @@ void Ctl::initRules(const Engine& engin) {
       if (rule) {
         const int phase = rule->phase();
         assert(phase >= 1 && phase <= PHASE_TOTAL);
-        if (phase >= 1 || phase <= PHASE_TOTAL) {
+        if (phase >= 1 && phase <= PHASE_TOTAL) {
           rules_[phase - 1].emplace(rule);
         }
       }
@@ -109,7 +109,7 @@ void Ctl::initRules(const Engine& engin) {
     if (rule) {
       const int phase = rule->phase();
       assert(phase >= 1 && phase <= PHASE_TOTAL);
-      if (phase >= 1 || phase <= PHASE_TOTAL) {
+      if (phase >= 1 && phase <= PHASE_TOTAL) {
         rules_[phase - 1].emplace(rule);
       }
     }

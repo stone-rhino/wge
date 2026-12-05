@@ -148,9 +148,9 @@ bool Transaction::processRequestHeaders(HeaderFind request_header_find,
     if (!results.empty()) {
       content_type = results.front();
     }
-    if (content_type.starts_with("application/x-www-form-urlencoded")) {
+    if (Common::startsWithCaseInsensitive(content_type, "application/x-www-form-urlencoded")) {
       request_body_processor_ = BodyProcessorType::UrlEncoded;
-    } else if (content_type.starts_with("multipart/form-data")) {
+    } else if (Common::startsWithCaseInsensitive(content_type, "multipart/form-data")) {
       request_body_processor_ = BodyProcessorType::MultiPart;
     } else {
       request_body_processor_ = BodyProcessorType::UnknownFormat;
@@ -195,9 +195,11 @@ bool Transaction::processRequestBody(std::string_view body, LogCallback log_call
     } break;
     case BodyProcessorType::MultiPart: {
       std::string_view content_type;
-      auto results = extractor_.request_header_find_("content-type");
-      if (!results.empty()) {
-        content_type = results.front();
+      if (extractor_.request_header_find_) {
+        auto results = extractor_.request_header_find_("content-type");
+        if (!results.empty()) {
+          content_type = results.front();
+        }
       }
       body_multi_part_.init(content_type, request_body_, engine_.config().upload_file_limit_);
     } break;
@@ -492,7 +494,7 @@ void Transaction::pushMatchedVariable(
 void Transaction::removeRule(
     const std::array<std::unordered_set<const Rule*>, PHASE_TOTAL>& rules) {
   // Sets the rule remove flags
-  for (RulePhaseType phase = current_phase_; phase < PHASE_TOTAL; ++phase) {
+  for (RulePhaseType phase = current_phase_; phase <= PHASE_TOTAL; ++phase) {
     auto& rule_set = rules[phase - 1];
     if (rule_set.empty())
       [[likely]] { continue; }
@@ -515,7 +517,7 @@ void Transaction::removeRuleTarget(
     const std::array<std::unordered_set<const Rule*>, PHASE_TOTAL>& rules,
     const std::vector<std::shared_ptr<Variable::VariableBase>>& variables) {
   // Sets the rule remove targets
-  for (RulePhaseType phase = current_phase_; phase < PHASE_TOTAL; ++phase) {
+  for (RulePhaseType phase = current_phase_; phase <= PHASE_TOTAL; ++phase) {
     auto& rule_set = rules[phase - 1];
     if (rule_set.empty())
       [[likely]] { continue; }
@@ -566,9 +568,11 @@ std::string_view Transaction::getMsgMacroExpanded() {
   if (current_rule_ && current_rule_->msgMacro()) {
     Wge::Common::EvaluateResults result;
     current_rule_->msgMacro()->evaluate(*this, result);
-    WGE_LOG_TRACE("evaluate msg macro: {}", VISTIT_VARIANT_AS_STRING(result.at(0).variant_));
-    if (IS_STRING_VIEW_VARIANT(result.front().variant_)) {
-      return std::get<std::string_view>(result.front().variant_);
+    if (!result.empty()) {
+      WGE_LOG_TRACE("evaluate msg macro: {}", VISTIT_VARIANT_AS_STRING(result.front().variant_));
+      if (IS_STRING_VIEW_VARIANT(result.front().variant_)) {
+        return std::get<std::string_view>(result.front().variant_);
+      }
     }
   }
 
@@ -579,9 +583,12 @@ std::string_view Transaction::getLogDataMacroExpanded() {
   if (current_rule_ && current_rule_->logDataMacro()) {
     Wge::Common::EvaluateResults result;
     current_rule_->logDataMacro()->evaluate(*this, result);
-    WGE_LOG_TRACE("evaluate logdata macro: {}", VISTIT_VARIANT_AS_STRING(result.at(0).variant_));
-    if (IS_STRING_VIEW_VARIANT(result.front().variant_)) {
-      return std::get<std::string_view>(result.front().variant_);
+    if (!result.empty()) {
+      WGE_LOG_TRACE("evaluate logdata macro: {}",
+                    VISTIT_VARIANT_AS_STRING(result.front().variant_));
+      if (IS_STRING_VIEW_VARIANT(result.front().variant_)) {
+        return std::get<std::string_view>(result.front().variant_);
+      }
     }
   }
 
@@ -592,9 +599,11 @@ std::string_view Transaction::getReplyMacroExpanded() {
   if (current_rule_ && current_rule_->replyMacro()) {
     Wge::Common::EvaluateResults result;
     current_rule_->replyMacro()->evaluate(*this, result);
-    WGE_LOG_TRACE("evaluate reply macro: {}", VISTIT_VARIANT_AS_STRING(result.at(0).variant_));
-    if (IS_STRING_VIEW_VARIANT(result.front().variant_)) {
-      return std::get<std::string_view>(result.front().variant_);
+    if (!result.empty()) {
+      WGE_LOG_TRACE("evaluate reply macro: {}", VISTIT_VARIANT_AS_STRING(result.front().variant_));
+      if (IS_STRING_VIEW_VARIANT(result.front().variant_)) {
+        return std::get<std::string_view>(result.front().variant_);
+      }
     }
   }
 
@@ -610,7 +619,7 @@ std::string_view Transaction::getPersistentStorageKey(PersistentStorage::Storage
         std::get<const Macro::MacroBase*>(persistent_storage_keys_[static_cast<size_t>(type)]);
     Common::EvaluateResults result;
     macro->evaluate(*const_cast<Transaction*>(this), result);
-    if (IS_STRING_VIEW_VARIANT(result.front().variant_)) {
+    if (!result.empty() && IS_STRING_VIEW_VARIANT(result.front().variant_)) {
       return std::get<std::string_view>(result.front().variant_);
     }
   }
@@ -640,7 +649,18 @@ void Transaction::initUniqueId() const {
   using namespace std::chrono;
   uint64_t timestamp =
       time_point_cast<std::chrono::milliseconds>(system_clock::now()).time_since_epoch().count();
-  int random = ::rand() % 100000 + 100000;
+  // Trivially destructible thread-local PRNG avoids glibc rand() global lock contention and does
+  // not block shared-library unloading.
+  thread_local uint64_t rng_state =
+      static_cast<uint64_t>(
+          steady_clock::now().time_since_epoch().count()) ^
+      static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&timestamp));
+  // SplitMix64 step
+  uint64_t z = (rng_state += 0x9e3779b97f4a7c15ULL);
+  z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+  z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+  z = z ^ (z >> 31);
+  uint64_t random = (z % 900000ULL) + 100000ULL;
   unique_id_ = std::format("{}.{}", timestamp, random);
 }
 
@@ -651,7 +671,8 @@ inline bool Transaction::process(RulePhaseType phase) {
   current_phase_ = phase;
 
   // Skip the phase that is allowed
-  if (allow_phases_.test(phase))
+  assert(phase >= 1 && phase <= PHASE_TOTAL);
+  if (allow_phases_.test(phase - 1))
     [[unlikely]] { return true; }
 
   // Get the rules in the given phase
@@ -737,7 +758,9 @@ inline std::optional<size_t> Transaction::getLocalVariableIndex(const std::strin
   // The key is case insensitive
   std::string less_case_key;
   less_case_key.reserve(key.size());
-  std::transform(key.begin(), key.end(), std::back_inserter(less_case_key), ::tolower);
+  for (char c : key) {
+    less_case_key.push_back(static_cast<char>(Common::asciiToLower(static_cast<unsigned char>(c))));
+  }
 
   auto iter_ns = tx_variables_.find(ns);
   if (iter_ns == tx_variables_.end())
@@ -752,11 +775,12 @@ inline std::optional<size_t> Transaction::getLocalVariableIndex(const std::strin
 
 inline size_t Transaction::getOrCreateLocalVariableIndex(const std::string& ns,
                                                          const std::string& key) {
-
   // The key is case insensitive
   std::string less_case_key;
   less_case_key.reserve(key.size());
-  std::transform(key.begin(), key.end(), std::back_inserter(less_case_key), ::tolower);
+  for (char c : key) {
+    less_case_key.push_back(static_cast<char>(Common::asciiToLower(static_cast<unsigned char>(c))));
+  }
 
   auto iter_ns = tx_variables_.find(ns);
   if (iter_ns == tx_variables_.end())
@@ -787,7 +811,11 @@ void Transaction::initCookies() const {
 
   cookies_.emplace();
 
-  // Get the cookies form the request headers
+  if (!extractor_.request_header_find_) {
+    return;
+  }
+
+  // Get the cookies from the request headers
   std::vector<std::string_view> result = extractor_.request_header_find_("cookie");
 
   // Parse the cookies
@@ -814,23 +842,24 @@ inline std::optional<bool> Transaction::doDisruptive(const Rule& rule, const Rul
     // If used on its own, allow will affect the entire transaction, stopping processing of the
     // current phase but also skipping over all other phases apart from the logging phase. (The
     // logging phase is special; it is designed to always execute.)
+    allow_phases_.set(0);
     allow_phases_.set(1);
     allow_phases_.set(2);
     allow_phases_.set(3);
-    allow_phases_.set(4);
     return true;
   } break;
   case Rule::Disruptive::ALLOW_PHASE: {
     // If used with parameter "phase", allow will cause the engine to stop processing the current
     // phase. Other phases will continue as normal.
-    allow_phases_.set(rule.phase());
+    assert(rule.phase() >= 1 && rule.phase() <= PHASE_TOTAL);
+    allow_phases_.set(rule.phase() - 1);
     return true;
   } break;
   case Rule::Disruptive::ALLOW_REQUEST: {
     // If used with parameter "request", allow will cause the engine to stop processing the current
     // phase. The next phase to be processed will be phase RESPONSE_HEADERS.
+    allow_phases_.set(0);
     allow_phases_.set(1);
-    allow_phases_.set(2);
     return true;
   } break;
     [[likely]] case Rule::Disruptive::BLOCK : {
@@ -842,23 +871,24 @@ inline std::optional<bool> Transaction::doDisruptive(const Rule& rule, const Rul
         // If used on its own, allow will affect the entire transaction, stopping processing of the
         // current phase but also skipping over all other phases apart from the logging phase. (The
         // logging phase is special; it is designed to always execute.)
+        allow_phases_.set(0);
         allow_phases_.set(1);
         allow_phases_.set(2);
         allow_phases_.set(3);
-        allow_phases_.set(4);
         return true;
       } break;
       case Rule::Disruptive::ALLOW_PHASE: {
         // If used with parameter "phase", allow will cause the engine to stop processing the
         // current phase. Other phases will continue as normal.
-        allow_phases_.set(rule.phase());
+        assert(rule.phase() >= 1 && rule.phase() <= PHASE_TOTAL);
+        allow_phases_.set(rule.phase() - 1);
         return true;
       } break;
       case Rule::Disruptive::ALLOW_REQUEST: {
         // If used with parameter "request", allow will cause the engine to stop processing the
         // current phase. The next phase to be processed will be phase RESPONSE_HEADERS.
+        allow_phases_.set(0);
         allow_phases_.set(1);
-        allow_phases_.set(2);
         return true;
       } break;
       case Rule::Disruptive::BLOCK: {
