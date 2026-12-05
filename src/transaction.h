@@ -850,6 +850,8 @@ public:
 
 public:
   std::string_view getUniqueId() const;
+  Common::EvaluationBudget& evaluationBudget() { return evaluation_budget_; }
+  const Common::EvaluationBudget& evaluationBudget() const { return evaluation_budget_; }
   AdditionalCondCallback getAdditionalCond() const { return additional_cond_; }
   void* getAdditionalCondUserdata() const { return additional_cond_user_data_; }
 
@@ -1025,6 +1027,7 @@ private:
   size_t string_arena_used_{0};
   char string_arena_[2048];
   std::shared_ptr<Common::PropertyStore> property_store_;
+  Common::EvaluationBudget evaluation_budget_;
 };
 
 using TransactionPtr = std::unique_ptr<Transaction>;

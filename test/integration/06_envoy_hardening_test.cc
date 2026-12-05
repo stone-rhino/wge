@@ -537,6 +537,71 @@ TEST(EnvoyHardeningTest, EvaluationBudgetConcurrentMetrics8Threads) {
   EXPECT_EQ(snap.total_steps_consumed, 8800u);
 }
 
+TEST(EnvoyHardeningTest, EvaluationBudgetWiredIntoTransactionProcess) {
+  const std::string rules = R"(
+      SecRuleEngine On
+      SecRule ARGS:q "@streq hit" "id:6001,phase:1,pass,t:none,setvar:tx.r1=1"
+      SecRule ARGS:q "@streq hit" "id:6002,phase:1,pass,t:none,setvar:tx.r2=1"
+      SecRule ARGS:q "@streq hit" "id:6003,phase:1,deny,t:none,setvar:tx.r3=1")";
+
+  // FailOpen: stop after 2 evaluated rules and allow request through.
+  {
+    Engine engine(spdlog::level::off);
+    ASSERT_TRUE(engine.load(rules).has_value());
+    engine.init();
+
+    Common::EvaluationBudgetConfig cfg;
+    cfg.max_steps = 2;
+    cfg.policy = Common::BudgetExceededPolicy::FailOpen;
+    engine.setEvaluationBudget(cfg);
+
+    {
+      auto tx = engine.makeTransaction();
+      tx->processUri("/test?q=hit", "GET", "1.1");
+      const bool allowed = tx->processRequestHeaders(nullptr, nullptr, 0);
+      EXPECT_TRUE(allowed);
+      EXPECT_TRUE(tx->evaluationBudget().isTripped());
+      EXPECT_EQ(tx->evaluationBudget().tripReason(), Common::BudgetTripReason::StepLimit);
+      EXPECT_TRUE(tx->hasVariable("", "r1"));
+      EXPECT_TRUE(tx->hasVariable("", "r2"));
+      EXPECT_FALSE(tx->hasVariable("", "r3"));
+    }
+
+    auto snap = engine.evaluationBudgetMetrics().snapshot();
+    EXPECT_EQ(snap.transactions_checked, 1u);
+    EXPECT_EQ(snap.step_limit_trips, 1u);
+    EXPECT_EQ(snap.fail_open_decisions, 1u);
+  }
+
+  // FailClosed: stop after 1 evaluated rule and reject request.
+  {
+    Engine engine(spdlog::level::off);
+    ASSERT_TRUE(engine.load(rules).has_value());
+    engine.init();
+
+    Common::EvaluationBudgetConfig cfg;
+    cfg.max_steps = 1;
+    cfg.policy = Common::BudgetExceededPolicy::FailClosed;
+    engine.setEvaluationBudget(cfg);
+
+    {
+      auto tx = engine.makeTransaction();
+      tx->processUri("/test?q=hit", "GET", "1.1");
+      const bool allowed = tx->processRequestHeaders(nullptr, nullptr, 0);
+      EXPECT_FALSE(allowed);
+      EXPECT_TRUE(tx->evaluationBudget().isTripped());
+      EXPECT_TRUE(tx->evaluationBudget().shouldBlockOnTrip());
+      EXPECT_TRUE(tx->hasVariable("", "r1"));
+      EXPECT_FALSE(tx->hasVariable("", "r2"));
+    }
+
+    auto snap = engine.evaluationBudgetMetrics().snapshot();
+    EXPECT_EQ(snap.transactions_checked, 1u);
+    EXPECT_EQ(snap.step_limit_trips, 1u);
+    EXPECT_EQ(snap.fail_closed_decisions, 1u);
+  }
+}
+
 // ============================================================================
 // 5. RedactionPlan Overlap Merge, In-Place Masking & Reversible DLP Tokens
 // ============================================================================

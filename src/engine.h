@@ -173,6 +173,21 @@ public:
   PersistentStorage::Storage& storage() const { return storage_; }
 
   /**
+   * Configure per-transaction CPU step / wall-clock evaluation budget guardrail.
+   */
+  void setEvaluationBudget(const Common::EvaluationBudgetConfig& config) {
+    evaluation_budget_config_ = config;
+    has_evaluation_budget_override_ = true;
+  }
+
+  const Common::EvaluationBudgetConfig& evaluationBudget() const {
+    return has_evaluation_budget_override_ ? evaluation_budget_config_
+                                           : config().evaluation_budget_;
+  }
+
+  Common::EvaluationBudgetMetrics& evaluationBudgetMetrics() const { return budget_metrics_; }
+
+  /**
    * Zero-startup-cost, sound per-phase rule gate built during Engine::init().
    * Combines O(1) empty-bucket fast skipping with lazy per-bucket ByteMask256 union gating using
    * exact abstract interpretation of CRS transform chains (zero eager transforms, zero Hyperscan
@@ -278,6 +293,9 @@ private:
   std::unique_ptr<Antlr4::Parser> parser_;
 
   mutable PersistentStorage::Storage storage_;
+  mutable Common::EvaluationBudgetMetrics budget_metrics_;
+  Common::EvaluationBudgetConfig evaluation_budget_config_;
+  bool has_evaluation_budget_override_{false};
 
   std::atomic<bool> has_property_store_{false};
   std::atomic<std::shared_ptr<Common::PropertyStore>> property_store_;

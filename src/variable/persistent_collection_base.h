@@ -152,7 +152,7 @@ protected:
 public:
   size_t size(Transaction& t) const {
     std::string_view collection_name = t.getPersistentStorageKey(type_);
-    auto collection = t.getEngine().storage().collection(type_, collection_name);
+    auto collection = t.getEngine().storage().getCollection(type_, collection_name);
     if (collection) {
       return collection->size();
     } else {
@@ -163,7 +163,7 @@ public:
   void travel(Transaction& t,
               std::function<bool(const std::string&, const Common::Variant&)> func) const {
     std::string_view collection_name = t.getPersistentStorageKey(type_);
-    auto collection = t.getEngine().storage().collection(type_, collection_name);
+    auto collection = t.getEngine().storage().getCollection(type_, collection_name);
     if (collection) {
       collection->travel(func);
     }
@@ -171,7 +171,7 @@ public:
 
   Common::Variant get(Transaction& t, std::string_view key) const {
     std::string_view collection_name = t.getPersistentStorageKey(type_);
-    auto collection = t.getEngine().storage().collection(type_, collection_name);
+    auto collection = t.getEngine().storage().getCollection(type_, collection_name);
     if (collection) {
       auto stored = collection->get(key);
       if (std::holds_alternative<int64_t>(stored)) {

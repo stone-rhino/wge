@@ -100,6 +100,20 @@ void Engine::init() {
     }
   }
 
+  // Apply configured PersistentStorage limits if specified in EngineConfig
+  const auto& eng_cfg = parser_->engineConfig();
+  if (eng_cfg.persistent_storage_max_collections_per_type_ > 0 ||
+      eng_cfg.persistent_storage_max_entries_per_collection_ > 0 ||
+      eng_cfg.persistent_storage_collection_ttl_.count() > 0 ||
+      eng_cfg.persistent_storage_default_entry_ttl_.count() > 0) {
+    PersistentStorage::Storage::Config storage_cfg;
+    storage_cfg.max_collections_per_type = eng_cfg.persistent_storage_max_collections_per_type_;
+    storage_cfg.max_entries_per_collection = eng_cfg.persistent_storage_max_entries_per_collection_;
+    storage_cfg.collection_ttl = eng_cfg.persistent_storage_collection_ttl_;
+    storage_cfg.default_entry_ttl = eng_cfg.persistent_storage_default_entry_ttl_;
+    storage_.setConfig(storage_cfg);
+  }
+
   is_init_ = true;
 }
 

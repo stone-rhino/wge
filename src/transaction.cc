@@ -42,7 +42,8 @@ constexpr size_t variable_key_with_macro_reserve = 16;
 constexpr int max_capture_size = 100;
 
 Transaction::Transaction(const Engine& engin, std::shared_ptr<Common::PropertyStore> property_store)
-    : engine_(engin), property_store_(std::move(property_store)) {
+    : engine_(engin), property_store_(std::move(property_store)),
+      evaluation_budget_(engin.evaluationBudget(), &engin.evaluationBudgetMetrics()) {
   if (!engine_.hasExtraTxNamespaces())
     [[likely]] {
       const size_t size = engine_.defaultTxVariableSize();
@@ -970,6 +971,9 @@ inline bool Transaction::process(RulePhaseType phase) {
   const auto& rules = engine_.rules(phase);
   const size_t rule_count = rules.size();
   const Wge::Rule* default_action = engine_.defaultActions(phase);
+  const bool check_budget = evaluation_budget_.enabled();
+  if (check_budget && evaluation_budget_.isTripped())
+    [[unlikely]] { return !evaluation_budget_.shouldBlockOnTrip(); }
 
   using Gate = Engine::PhaseRuleGate;
   static constexpr Common::ByteMask256 kNonSpaceWsMask{
@@ -1118,6 +1122,12 @@ inline bool Transaction::process(RulePhaseType phase) {
     // MATCHED_VPTREE, and tx_references_.
     if (rule_dirty_flags_ != 0)
       [[unlikely]] { clearRuleDirtyState(); }
+
+    if (check_budget)
+      [[unlikely]] {
+        if (!evaluation_budget_.consume(1))
+          [[unlikely]] { return !evaluation_budget_.shouldBlockOnTrip(); }
+      }
 
     // Evaluate the rule
     auto is_matched = current_rule_->evaluate(*this);
