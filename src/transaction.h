@@ -424,6 +424,7 @@ public:
   // Current evaluation state
 public:
   const Engine& getEngine() const { return engine_; }
+  RulePhaseType getCurrentPhase() const { return current_phase_; }
   const Rule* getCurrentEvaluateRule() const { return current_rule_; }
   void setCurrentEvaluateRule(const Rule* rule) {
     current_rule_ = rule;
@@ -869,6 +870,8 @@ public:
   std::string_view getUniqueId() const;
   Common::EvaluationBudget& evaluationBudget() { return evaluation_budget_; }
   const Common::EvaluationBudget& evaluationBudget() const { return evaluation_budget_; }
+  const Common::TransactionStats& stats() const { return stats_; }
+  Common::TransactionStats& mutableStats() { return stats_; }
   AdditionalCondCallback getAdditionalCond() const { return additional_cond_; }
   void* getAdditionalCondUserdata() const { return additional_cond_user_data_; }
 
@@ -1193,6 +1196,7 @@ private:
   char string_arena_[2048];
   std::shared_ptr<Common::PropertyStore> property_store_;
   Common::EvaluationBudget evaluation_budget_;
+  Common::TransactionStats stats_;
 };
 
 using TransactionPtr = std::unique_ptr<Transaction>;

@@ -734,5 +734,75 @@ TEST(StabilityAndAdversarialTest, EndpointContractAiDomainRoutingAndStrictSchema
   }
 }
 
+TEST(StabilityAndAdversarialTest, TransactionStatsInnerLoopBudgetAndPropertyDepth) {
+  const std::string directive = R"SECLANG(
+      SecRuleEngine On
+      SecRule ARGS "@rx (?i)impossible_attack_pattern_xyz" "id:7901,phase:2,pass,nolog,t:none"
+      SecRule ARGS "@contains needle_never_seen" "id:7902,phase:2,pass,nolog,t:none"
+      SecRule REQUEST_HEADERS:X-Only-If-Present "@contains bad" "id:7903,phase:1,pass,nolog,t:none"
+  )SECLANG";
+
+  Engine engine(spdlog::level::off);
+  ASSERT_TRUE(engine.load(directive).has_value());
+  engine.init();
+
+  // 1) Engine::updatePropertyStore respects config().max_json_depth_ (default 0 -> 128 fallback).
+  auto makeNestedJson = [](size_t depth) {
+    std::string s;
+    for (size_t i = 0; i < depth; ++i) {
+      s += "{\"a\":";
+    }
+    s += "1";
+    for (size_t i = 0; i < depth; ++i) {
+      s += "}";
+    }
+    return s;
+  };
+  EXPECT_TRUE(engine.updatePropertyStore(makeNestedJson(32)).has_value());
+  EXPECT_FALSE(engine.updatePropertyStore(makeNestedJson(140)).has_value());
+
+  // 2) Transaction::stats() tracks gated skips, rule evaluations, operator evals, and resets cleanly.
+  auto t = engine.makeTransaction();
+  const std::string clean_uri = "/page?a=1&b=2";
+  t->processUri(clean_uri, "GET", "1.1");
+  t->processRequestHeaders(nullptr, nullptr, 0);
+  t->processRequestBody("");
+  EXPECT_GE(t->stats().rules_gated_skipped, 1U);
+  EXPECT_FALSE(t->stats().budget_tripped);
+  EXPECT_EQ(t->stats().budget_trip_phase, 0);
+
+  t->reset();
+  EXPECT_EQ(t->stats().rules_evaluated, 0U);
+  EXPECT_EQ(t->stats().rules_gated_skipped, 0U);
+  EXPECT_EQ(t->stats().operator_evals, 0U);
+  EXPECT_FALSE(t->stats().budget_tripped);
+  EXPECT_EQ(t->stats().budget_trip_phase, 0);
+
+  // 3) Inner-loop EvaluationBudget trips mid-rule on a large ARGS collection.
+  Common::EvaluationBudgetConfig bcfg;
+  bcfg.max_steps = 12;
+  bcfg.check_interval_steps_ = 4;
+  bcfg.policy = Common::BudgetExceededPolicy::FailClosed;
+  engine.setEvaluationBudget(bcfg);
+
+  // Build URI with 200 args that include characters matching both rules' prefilters so the rule
+  // enters Rule::evaluate() and iterates over all 200 ARGS values.
+  std::string many_args_uri = "/flood?p0=impossible_attack_pattern_xy0_needle_never_see0";
+  for (int i = 1; i < 200; ++i) {
+    many_args_uri += "&p" + std::to_string(i) + "=val_" + std::to_string(i);
+  }
+
+  t->reset();
+  t->processUri(many_args_uri, "GET", "1.1");
+  EXPECT_TRUE(t->processRequestHeaders(nullptr, nullptr, 0));
+  EXPECT_FALSE(t->processRequestBody(""));
+  EXPECT_TRUE(t->evaluationBudget().isTripped());
+  EXPECT_EQ(t->evaluationBudget().tripReason(), Common::BudgetTripReason::StepLimit);
+  EXPECT_EQ(t->evaluationBudget().tripPhase(), 2);
+  EXPECT_TRUE(t->stats().budget_tripped);
+  EXPECT_EQ(t->stats().budget_trip_phase, 2);
+  EXPECT_LT(t->stats().operator_evals, 40U);
+}
+
 } // namespace Integration
 } // namespace Wge

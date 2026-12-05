@@ -194,15 +194,39 @@ bool Rule::evaluate(Transaction& t) const {
   const bool has_transforms = !effective_transforms_.empty();
   const bool has_unmatched_work =
       !unmatched_branch_actions_.empty() || (chain_ && unmatchedMultiChain()) || allMatch();
+  const bool check_budget = t.evaluationBudget().enabled();
+  const int8_t cur_phase = static_cast<int8_t>(t.getCurrentPhase());
+  uint64_t pending_budget_steps = 0;
+  uint64_t local_op_evals = 0;
+  struct EvalExitGuard {
+    Transaction& tx;
+    bool check_budget;
+    int8_t phase;
+    uint64_t& pending_steps;
+    uint64_t& op_evals;
+    ~EvalExitGuard() {
+      tx.mutableStats().operator_evals += op_evals;
+      if (check_budget && pending_steps > 0)
+        [[unlikely]] { (void)tx.evaluationBudget().flushInner(pending_steps, phase); }
+    }
+  } exit_guard{t, check_budget, cur_phase, pending_budget_steps, local_op_evals};
 
   // Evaluate the variables
   bool rule_matched = false;
+  bool first_eval = true;
   for (auto& var : variables_) {
     result.clear();
     evaluateVariable(t, var, result);
 
     // Evaluate each variable result
     for (size_t i = 0; i < result.size(); ++i) {
+      if (check_budget)
+        [[unlikely]] {
+          if (first_eval) {
+            first_eval = false;
+          } else if (!t.evaluationBudget().consumeInner(pending_budget_steps, cur_phase))
+            [[unlikely]] { return false; }
+        }
       const Common::EvaluateElement& variable_value = result[i];
       bool transformed = false;
       if (has_transforms && IS_STRING_VIEW_VARIANT(variable_value.variant_))
@@ -222,6 +246,7 @@ bool Rule::evaluate(Transaction& t) const {
 
       // Evaluate the operator
       op_results.clear();
+      ++local_op_evals;
       evaluateOperator(t, transformed ? transformed_value.variant_ : variable_value.variant_, var,
                        op_results);
       assert(!op_results.empty());
@@ -325,6 +350,8 @@ bool Rule::evaluate(Transaction& t) const {
   }
 
   // Evaluate the chained rules
+  if (check_budget && t.evaluationBudget().isTripped())
+    [[unlikely]] { return false; }
   if (chain_ && !matchedMultiChain() && !unmatchedMultiChain())
     [[unlikely]] {
       if ((rule_matched && matchedChain()) || (!rule_matched && unmatchedChain())) {
@@ -629,9 +656,26 @@ bool Rule::evaluateWithMultiMatch(Transaction& t) const {
   Transaction::TransformList transform_list;
   Operator::OperatorBase::Results op_results;
   const bool need_push_matched = isNeedPushMatched();
+  const bool check_budget = t.evaluationBudget().enabled();
+  const int8_t cur_phase = static_cast<int8_t>(t.getCurrentPhase());
+  uint64_t pending_budget_steps = 0;
+  uint64_t local_op_evals = 0;
+  struct MultiMatchExitGuard {
+    Transaction& tx;
+    bool check_budget;
+    int8_t phase;
+    uint64_t& pending_steps;
+    uint64_t& op_evals;
+    ~MultiMatchExitGuard() {
+      tx.mutableStats().operator_evals += op_evals;
+      if (check_budget && pending_steps > 0)
+        [[unlikely]] { (void)tx.evaluationBudget().flushInner(pending_steps, phase); }
+    }
+  } exit_guard{t, check_budget, cur_phase, pending_budget_steps, local_op_evals};
 
   // Evaluate the variables
   bool rule_matched = false;
+  bool first_eval = true;
   for (auto& var : variables_) {
     result.clear();
     evaluateVariable(t, var, result);
@@ -641,6 +685,13 @@ bool Rule::evaluateWithMultiMatch(Transaction& t) const {
     // Evaluate each variable result
     const Common::EvaluateElement* evaluated_value = nullptr;
     for (size_t i = 0; i < result.size();) {
+      if (check_budget)
+        [[unlikely]] {
+          if (first_eval) {
+            first_eval = false;
+          } else if (!t.evaluationBudget().consumeInner(pending_budget_steps, cur_phase))
+            [[unlikely]] { return false; }
+        }
       if (evaluated_value == nullptr) {
         evaluated_value = &result[i];
         transformed_value.clear();
@@ -651,6 +702,7 @@ bool Rule::evaluateWithMultiMatch(Transaction& t) const {
 
       // Evaluate the operator
       op_results.clear();
+      ++local_op_evals;
       evaluateOperator(t, evaluated_value->variant_, var, op_results);
       assert(!op_results.empty());
 

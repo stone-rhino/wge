@@ -66,8 +66,8 @@ Transaction::~Transaction() = default;
 
 void Transaction::reset() {
   // Flush evaluation budget metrics for the finished request and start a clean budget.
-  evaluation_budget_ =
-      Common::EvaluationBudget(engine_.evaluationBudget(), &engine_.evaluationBudgetMetrics());
+  evaluation_budget_.reset(engine_.evaluationBudget(), &engine_.evaluationBudgetMetrics());
+  stats_.reset();
 
   // Reset HTTP extractor, connection, request/response lines, and bodies.
   extractor_ = HttpExtractor{};
@@ -1162,7 +1162,23 @@ inline bool Transaction::process(RulePhaseType phase) {
   const Wge::Rule* default_action = engine_.defaultActions(phase);
   const bool check_budget = evaluation_budget_.enabled();
   if (check_budget && evaluation_budget_.isTripped())
-    [[unlikely]] { return !evaluation_budget_.shouldBlockOnTrip(); }
+    [[unlikely]] {
+      stats_.budget_tripped = true;
+      stats_.budget_trip_phase = evaluation_budget_.tripPhase();
+      return !evaluation_budget_.shouldBlockOnTrip();
+    }
+
+  uint64_t local_evaluated = 0;
+  uint64_t local_gated_skipped = 0;
+  struct PhaseStatsGuard {
+    Common::TransactionStats& stats;
+    uint64_t& evaluated;
+    uint64_t& gated_skipped;
+    ~PhaseStatsGuard() {
+      stats.rules_evaluated += evaluated;
+      stats.rules_gated_skipped += gated_skipped;
+    }
+  } stats_guard{stats_, local_evaluated, local_gated_skipped};
 
   using Gate = Engine::PhaseRuleGate;
   static constexpr Common::ByteMask256 kNonSpaceWsMask{
@@ -1332,6 +1348,7 @@ inline bool Transaction::process(RulePhaseType phase) {
           [[likely]] {
             if (rule_dirty_flags_ != 0)
               [[unlikely]] { clearRuleDirtyState(); }
+            ++local_gated_skipped;
             ++rule_idx;
             continue;
           }
@@ -1349,12 +1366,24 @@ inline bool Transaction::process(RulePhaseType phase) {
 
     if (check_budget)
       [[unlikely]] {
-        if (!evaluation_budget_.consume(1))
-          [[unlikely]] { return !evaluation_budget_.shouldBlockOnTrip(); }
+        if (!evaluation_budget_.consume(1, static_cast<int8_t>(phase)))
+          [[unlikely]] {
+            stats_.budget_tripped = true;
+            stats_.budget_trip_phase = evaluation_budget_.tripPhase();
+            return !evaluation_budget_.shouldBlockOnTrip();
+          }
       }
 
     // Evaluate the rule
+    ++local_evaluated;
     auto is_matched = current_rule_->evaluate(*this);
+
+    if (check_budget && evaluation_budget_.isTripped())
+      [[unlikely]] {
+        stats_.budget_tripped = true;
+        stats_.budget_trip_phase = evaluation_budget_.tripPhase();
+        return !evaluation_budget_.shouldBlockOnTrip();
+      }
 
     if (!is_matched || current_rule_->operators().empty())
       [[likely]] {

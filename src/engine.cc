@@ -76,7 +76,10 @@ std::expected<bool, std::string> Engine::load(const std::string& directive) {
 std::expected<bool, std::string> Engine::updatePropertyStore(const std::string& json_string) {
   std::shared_ptr<Common::PropertyStore> new_property_store =
       std::make_shared<Common::PropertyStore>();
-  auto result = new_property_store->loadFromJsonString(json_string);
+  const size_t max_depth = config().max_json_depth_ > 0
+                               ? config().max_json_depth_
+                               : Common::PropertyStore::kDefaultMaxJsonDepth;
+  auto result = new_property_store->loadFromJsonString(json_string, max_depth);
   if (!result.has_value()) {
     return std::unexpected<std::string>(result.error());
   }
