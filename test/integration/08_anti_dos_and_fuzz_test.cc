@@ -538,6 +538,9 @@ TEST(AntiDosAndFuzzTest, StructureAwareMutationFuzzer100k) {
         const size_t split = mutated.size() / 2;
         (void)Common::Ragel::Json::parseStream(std::string_view(mutated).substr(0, split), kv_map,
                                                kv_linked, *state, false);
+        // Clear chunk-1 views before chunk 2 since parseStream clears its internal escape buffer.
+        kv_map.clear();
+        kv_linked.clear();
         (void)Common::Ragel::Json::parseStream(std::string_view(mutated).substr(split), kv_map,
                                                kv_linked, *state, true);
       }
