@@ -59,11 +59,39 @@ struct EvaluationBudgetConfig {
   uint64_t max_duration_ns{0};
   // Amortize steady_clock::now() reads by checking the clock once every N consumed steps.
   uint32_t clock_check_stride{16};
+  // Amortize inner-loop variable collection budget checks once every N iterations.
+  uint32_t check_interval_steps_{16};
   // Fail-open or fail-closed policy when the circuit breaker trips.
   BudgetExceededPolicy policy{BudgetExceededPolicy::FailOpen};
 
   [[nodiscard]] constexpr bool enabled() const noexcept {
     return max_steps > 0 || max_duration_ns > 0;
+  }
+
+  [[nodiscard]] constexpr uint32_t effectiveCheckInterval() const noexcept {
+    return check_interval_steps_ > 0 ? check_interval_steps_ : 1u;
+  }
+};
+
+/**
+ * Lightweight per-transaction observability counters ready for Envoy Prometheus / Stats export.
+ * Designed as a plain POD-like struct so Transaction::reset() clears it in O(1) with zero allocs.
+ */
+struct TransactionStats {
+  uint64_t rules_evaluated{0};
+  uint64_t rules_gated_skipped{0};
+  uint64_t operator_evals{0};
+  bool budget_tripped{false};
+  int8_t budget_trip_phase{0};
+  uint64_t total_eval_ns{0};
+
+  void reset() noexcept {
+    rules_evaluated = 0;
+    rules_gated_skipped = 0;
+    operator_evals = 0;
+    budget_tripped = false;
+    budget_trip_phase = 0;
+    total_eval_ns = 0;
   }
 };
 
@@ -131,7 +159,8 @@ public:
       : config_(other.config_), metrics_(other.metrics_), start_time_(other.start_time_),
         steps_consumed_(other.steps_consumed_),
         steps_since_clock_check_(other.steps_since_clock_check_), started_(other.started_),
-        tripped_(other.tripped_), finished_(other.finished_), trip_reason_(other.trip_reason_) {
+        tripped_(other.tripped_), finished_(other.finished_), trip_reason_(other.trip_reason_),
+        trip_phase_(other.trip_phase_) {
     other.metrics_ = nullptr;
     other.finished_ = true;
   }
@@ -148,6 +177,7 @@ public:
       tripped_ = other.tripped_;
       finished_ = other.finished_;
       trip_reason_ = other.trip_reason_;
+      trip_phase_ = other.trip_phase_;
       other.metrics_ = nullptr;
       other.finished_ = true;
     }
@@ -164,6 +194,11 @@ public:
   }
 
   /**
+   * Reset the budget for reuse with the same config/metrics target (e.g. Transaction::reset()).
+   */
+  void reset() noexcept { reset(config_, metrics_); }
+
+  /**
    * Reset the budget for reuse with a new config/metrics target.
    */
   void reset(EvaluationBudgetConfig config, EvaluationBudgetMetrics* metrics = nullptr) noexcept {
@@ -177,13 +212,16 @@ public:
     tripped_ = false;
     finished_ = false;
     trip_reason_ = BudgetTripReason::None;
+    trip_phase_ = 0;
   }
 
   /**
    * Consume `steps` evaluation units and check whether the transaction remains within budget.
+   * @param steps Evaluation units to charge
+   * @param phase Optional WAF phase (1-5) recorded if this call trips the breaker
    * @return true if evaluation may continue, false if the budget has been exceeded.
    */
-  [[nodiscard]] bool consume(uint64_t steps = 1) noexcept {
+  [[nodiscard]] bool consume(uint64_t steps = 1, int8_t phase = 0) noexcept {
     if (!config_.enabled()) [[likely]] {
       return true;
     }
@@ -193,7 +231,7 @@ public:
 
     steps_consumed_ = saturatingAdd(steps_consumed_, steps);
     if (config_.max_steps > 0 && steps_consumed_ > config_.max_steps) [[unlikely]] {
-      trip(BudgetTripReason::StepLimit);
+      trip(BudgetTripReason::StepLimit, phase);
       return false;
     }
 
@@ -209,7 +247,7 @@ public:
           config_.clock_check_stride == 0 ? 1ULL : static_cast<uint64_t>(config_.clock_check_stride);
       if (steps_since_clock_check_ >= stride) {
         steps_since_clock_check_ = 0;
-        return checkTime(Clock::now());
+        return checkTime(Clock::now(), phase);
       }
     }
 
@@ -217,9 +255,43 @@ public:
   }
 
   /**
+   * Amortized inner-loop helper for large variable collections (e.g. 5,000 ARGS entries).
+   * Accumulates `pending_steps` locally and only charges EvaluationBudget every
+   * `check_interval_steps_` iterations, avoiding repeated clock/limit checks per element.
+   */
+  [[nodiscard]] bool consumeInner(uint64_t& pending_steps, int8_t phase = 0) noexcept {
+    if (!config_.enabled()) [[likely]] {
+      return true;
+    }
+    if (tripped_) [[unlikely]] {
+      return false;
+    }
+    ++pending_steps;
+    if (pending_steps >= static_cast<uint64_t>(config_.effectiveCheckInterval())) [[unlikely]] {
+      const uint64_t batch = pending_steps;
+      pending_steps = 0;
+      return consume(batch, phase);
+    }
+    return true;
+  }
+
+  /**
+   * Flush any remaining inner-loop `pending_steps` after exiting a collection loop.
+   */
+  [[nodiscard]] bool flushInner(uint64_t& pending_steps, int8_t phase = 0) noexcept {
+    if (pending_steps == 0 || !config_.enabled()) [[likely]] {
+      pending_steps = 0;
+      return !tripped_;
+    }
+    const uint64_t batch = pending_steps;
+    pending_steps = 0;
+    return consume(batch, phase);
+  }
+
+  /**
    * Deterministic-clock variant of consume() for unit testing or callers with cached timestamps.
    */
-  [[nodiscard]] bool consumeAt(uint64_t steps, TimePoint now) noexcept {
+  [[nodiscard]] bool consumeAt(uint64_t steps, TimePoint now, int8_t phase = 0) noexcept {
     if (!config_.enabled()) [[likely]] {
       return true;
     }
@@ -229,7 +301,7 @@ public:
 
     steps_consumed_ = saturatingAdd(steps_consumed_, steps);
     if (config_.max_steps > 0 && steps_consumed_ > config_.max_steps) [[unlikely]] {
-      trip(BudgetTripReason::StepLimit);
+      trip(BudgetTripReason::StepLimit, phase);
       return false;
     }
 
@@ -245,7 +317,7 @@ public:
           config_.clock_check_stride == 0 ? 1ULL : static_cast<uint64_t>(config_.clock_check_stride);
       if (steps_since_clock_check_ >= stride) {
         steps_since_clock_check_ = 0;
-        return checkTime(now);
+        return checkTime(now, phase);
       }
     }
 
@@ -256,7 +328,7 @@ public:
    * Explicitly check the wall-clock deadline (e.g. before entering an expensive phase/operator).
    * @return true if within deadline, false if exceeded.
    */
-  [[nodiscard]] bool checkTime(TimePoint now = Clock::now()) noexcept {
+  [[nodiscard]] bool checkTime(TimePoint now = Clock::now(), int8_t phase = 0) noexcept {
     if (tripped_) [[unlikely]] {
       return false;
     }
@@ -273,7 +345,7 @@ public:
       const auto elapsed =
           std::chrono::duration_cast<std::chrono::nanoseconds>(now - start_time_).count();
       if (elapsed >= 0 && static_cast<uint64_t>(elapsed) >= config_.max_duration_ns) [[unlikely]] {
-        trip(BudgetTripReason::TimeLimit);
+        trip(BudgetTripReason::TimeLimit, phase);
         return false;
       }
     }
@@ -297,6 +369,7 @@ public:
   [[nodiscard]] bool enabled() const noexcept { return config_.enabled(); }
   [[nodiscard]] bool isTripped() const noexcept { return tripped_; }
   [[nodiscard]] BudgetTripReason tripReason() const noexcept { return trip_reason_; }
+  [[nodiscard]] int8_t tripPhase() const noexcept { return trip_phase_; }
   [[nodiscard]] BudgetExceededPolicy policy() const noexcept { return config_.policy; }
   [[nodiscard]] bool shouldBlockOnTrip() const noexcept {
     return tripped_ && config_.policy == BudgetExceededPolicy::FailClosed;
@@ -325,12 +398,13 @@ private:
     return a + b;
   }
 
-  void trip(BudgetTripReason reason) noexcept {
+  void trip(BudgetTripReason reason, int8_t phase) noexcept {
     if (tripped_) {
       return;
     }
     tripped_ = true;
     trip_reason_ = reason;
+    trip_phase_ = phase;
     if (metrics_) {
       if (reason == BudgetTripReason::StepLimit) {
         metrics_->step_limit_trips.fetch_add(1, std::memory_order_relaxed);
@@ -355,6 +429,7 @@ private:
   bool tripped_{false};
   bool finished_{false};
   BudgetTripReason trip_reason_{BudgetTripReason::None};
+  int8_t trip_phase_{0};
 };
 
 } // namespace Common

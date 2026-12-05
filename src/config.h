@@ -146,6 +146,14 @@ struct EngineConfig {
   size_t persistent_storage_max_entries_per_collection_{0};
   std::chrono::milliseconds persistent_storage_collection_ttl_{0};
   std::chrono::milliseconds persistent_storage_default_entry_ttl_{0};
+
+  // Envoy inline-proxy Anti-DoS input & transformation resource caps
+  // (all default to 0 = unlimited for 100% backwards compatibility).
+  uint32_t max_json_depth_{0};
+  uint32_t max_xml_depth_{0};
+  uint32_t max_multipart_parts_{0};
+  uint32_t max_query_params_{0};
+  uint64_t max_transform_output_bytes_{0};
 };
 
 /**
