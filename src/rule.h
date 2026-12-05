@@ -21,7 +21,6 @@
 #pragma once
 
 #include <bitset>
-#include <list>
 #include <memory>
 #include <optional>
 #include <string_view>
@@ -109,6 +108,13 @@ public:
    * @param default_action_rule The default action rule.
    */
   void initFlags(const Rule& default_action_rule);
+
+  /**
+   * Flatten default and rule-specific transformations into effective_transforms_ once during
+   * engine initialization to avoid per-evaluation lookups and allocations.
+   * @param default_action_rule The default action rule for this phase, or nullptr.
+   */
+  void initEffectiveTransforms(const Rule* default_action_rule);
 
   /**
    * Evaluate the rule
@@ -302,10 +308,11 @@ private:
   inline void evaluateVariable(Transaction& t,
                                const std::unique_ptr<Wge::Variable::VariableBase>& var,
                                Common::EvaluateResults& result) const;
-  inline void
-  evaluateTransform(Transaction& t, const Wge::Variable::VariableBase* var,
-                    const Common::EvaluateElement& input, Common::EvaluateElement& output,
-                    std::list<const Transformation::TransformBase*>& transform_list) const;
+  inline bool evaluateTransform(Transaction& t, const Wge::Variable::VariableBase* var,
+                                const Common::EvaluateElement& input,
+                                Common::EvaluateElement& output,
+                                Transaction::TransformList& transform_list,
+                                bool record_transforms) const;
   inline void evaluateOperator(Transaction& t, const Common::Variant& var_value,
                                const std::unique_ptr<Wge::Variable::VariableBase>& var,
                                Operator::OperatorBase::Results& results) const;
@@ -396,6 +403,7 @@ private:
 
   std::vector<std::unique_ptr<Variable::VariableBase>> variables_;
   std::vector<std::unique_ptr<Transformation::TransformBase>> transforms_;
+  std::vector<const Transformation::TransformBase*> effective_transforms_;
   std::vector<std::unique_ptr<Operator::OperatorBase>> operators_;
   std::vector<const Action::ActionBase*> matched_branch_actions_;
   std::vector<const Action::ActionBase*> unmatched_branch_actions_;

@@ -165,12 +165,13 @@ void Engine::initRules() {
       rule.initPmfOperator(parser_->engineConfig().pmf_serialize_dir_);
     }
 
-    // Initialize the flags according to the default action rule
+    // Initialize the flags and effective transformations according to the default action rule
+    auto default_action_rule = defaultActions(phase);
     for (auto& rule : rules) {
-      auto default_action_rule = defaultActions(phase);
       if (default_action_rule) {
         rule.initFlags(*default_action_rule);
       }
+      rule.initEffectiveTransforms(default_action_rule);
     }
 
     // Initialize the rules ctl

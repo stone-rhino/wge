@@ -20,6 +20,7 @@
  */
 #pragma once
 
+#include <algorithm>
 #include <forward_list>
 #include <functional>
 #include <memory>
@@ -30,6 +31,7 @@
 #include <variant>
 #include <vector>
 
+#include <absl/container/inlined_vector.h>
 #include <boost/unordered/unordered_flat_map.hpp>
 #include <boost/unordered/unordered_flat_set.hpp>
 
@@ -100,6 +102,8 @@ public:
     std::string_view protocol_;
   };
 
+  using TransformList = absl::InlinedVector<const Transformation::TransformBase*, 4>;
+
   // For the MATCHED_VAR_NAME, MATCHED_VAR, MATCHED_VARS_NAMES, MATCHED_VARS
   struct MatchedVariable {
     // The matched variable
@@ -115,16 +119,23 @@ public:
     std::string_view captured_value_;
 
     // The list of transformations that applied to the matched variable
-    std::list<const Transformation::TransformBase*> transform_list_;
+    TransformList transform_list_;
 
     MatchedVariable(const Variable::VariableBase* variable,
                     const Common::EvaluateElement& original_value,
                     const Common::EvaluateElement& transformed_value,
-                    std::string_view captured_value,
-                    std::list<const Transformation::TransformBase*>&& transform_list)
+                    std::string_view captured_value, TransformList&& transform_list)
         : variable_(variable), original_value_(original_value),
           transformed_value_(transformed_value), captured_value_(captured_value),
           transform_list_(std::move(transform_list)) {}
+
+    MatchedVariable(const Variable::VariableBase* variable,
+                    const Common::EvaluateElement& original_value,
+                    const Common::EvaluateElement& transformed_value,
+                    std::string_view captured_value, const TransformList& transform_list)
+        : variable_(variable), original_value_(original_value),
+          transformed_value_(transformed_value), captured_value_(captured_value),
+          transform_list_(transform_list) {}
   };
 
   struct TransformCacheKey {
@@ -141,14 +152,20 @@ public:
     }
 
     friend size_t hash_value(const TransformCacheKey& key) {
-      return std::hash<const void*>()(key.input_data_view_.data()) ^
-             (std::hash<size_t>()(key.input_data_view_.size()) << 2) ^
-             (std::hash<const char*>()(key.transformation_name_) << 4);
+      uint64_t h1 = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(key.input_data_view_.data()));
+      uint64_t h2 = static_cast<uint64_t>(key.input_data_view_.size());
+      uint64_t h3 = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(key.transformation_name_));
+      uint64_t h = h1 * 0x9e3779b97f4a7c15ULL;
+      h ^= h2 + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+      h ^= h3 * 0xbf58476d1ce4e5b9ULL;
+      h ^= h >> 30;
+      return static_cast<size_t>(h);
     }
   };
 
-  using TransformCache =
-      boost::unordered_flat_map<TransformCacheKey, std::optional<Common::EvaluateElement>>;
+  // EMPTY_VARIANT (std::monostate) caches a negative/no-op transformation result;
+  // std::string_view caches the interned transformed value.
+  using TransformCache = boost::unordered_flat_map<TransformCacheKey, Common::Variant>;
 
   /**
    * The log callback
@@ -453,8 +470,13 @@ public:
                            RuleChainIndexType rule_chain_index,
                            const Common::EvaluateElement& original_value,
                            const Common::EvaluateElement& transformed_value,
-                           std::string_view captured_value,
-                           std::list<const Transformation::TransformBase*>&& transform_list);
+                           std::string_view captured_value, TransformList&& transform_list);
+
+  void pushMatchedVariable(const Variable::VariableBase* variable,
+                           RuleChainIndexType rule_chain_index,
+                           const Common::EvaluateElement& original_value,
+                           const Common::EvaluateElement& transformed_value,
+                           std::string_view captured_value, const TransformList& transform_list);
 
   /**
    * Add a matched operator property tree node.
@@ -463,10 +485,13 @@ public:
    * @param optree the matched operator property tree node.
    */
   void pushMatchedOPTree(RuleChainIndexType rule_chain_index, const Common::PropertyTree* optree) {
-    auto& optrees =
-        matched_optrees_.try_emplace(rule_chain_index, std::vector<const Common::PropertyTree*>())
-            .first->second;
-    optrees.emplace_back(optree);
+    assert(rule_chain_index >= -1);
+    const size_t idx = static_cast<size_t>(rule_chain_index + 1);
+    if (idx >= matched_optrees_.size()) {
+      matched_optrees_.resize(idx + 1);
+    }
+    matched_optrees_[idx].emplace_back(optree);
+    has_matched_optrees_ = true;
   }
 
   /**
@@ -476,10 +501,13 @@ public:
    * @param vptree the matched variable property tree node.
    */
   void pushMatchedVPTree(RuleChainIndexType rule_chain_index, const Common::PropertyTree* vptree) {
-    auto& vptrees =
-        matched_vptrees_.try_emplace(rule_chain_index, std::vector<const Common::PropertyTree*>())
-            .first->second;
-    vptrees.emplace_back(vptree);
+    assert(rule_chain_index >= -1);
+    const size_t idx = static_cast<size_t>(rule_chain_index + 1);
+    if (idx >= matched_vptrees_.size()) {
+      matched_vptrees_.resize(idx + 1);
+    }
+    matched_vptrees_[idx].emplace_back(vptree);
+    has_matched_vptrees_ = true;
   }
 
   /**
@@ -487,9 +515,11 @@ public:
    * @return the matched variables.
    */
   const std::vector<MatchedVariable>& getMatchedVariables(int rule_chain_index) const {
-    auto iter = matched_variables_.find(rule_chain_index);
-    if (iter != matched_variables_.end()) {
-      return iter->second;
+    if (rule_chain_index >= -1) {
+      const size_t idx = static_cast<size_t>(rule_chain_index + 1);
+      if (idx < matched_variables_.size()) {
+        return matched_variables_[idx];
+      }
     }
 
     static const std::vector<MatchedVariable> empty_vector;
@@ -501,9 +531,11 @@ public:
    * @return the matched operator property tree nodes.
    */
   const std::vector<const Common::PropertyTree*>& getMatchedOPTrees(int rule_chain_index) const {
-    auto iter = matched_optrees_.find(rule_chain_index);
-    if (iter != matched_optrees_.end()) {
-      return iter->second;
+    if (rule_chain_index >= -1) {
+      const size_t idx = static_cast<size_t>(rule_chain_index + 1);
+      if (idx < matched_optrees_.size()) {
+        return matched_optrees_[idx];
+      }
     }
 
     static const std::vector<const Common::PropertyTree*> empty_vector;
@@ -515,9 +547,11 @@ public:
    * @return the matched variable property tree nodes.
    */
   const std::vector<const Common::PropertyTree*>& getMatchedVPTrees(int rule_chain_index) const {
-    auto iter = matched_vptrees_.find(rule_chain_index);
-    if (iter != matched_vptrees_.end()) {
-      return iter->second;
+    if (rule_chain_index >= -1) {
+      const size_t idx = static_cast<size_t>(rule_chain_index + 1);
+      if (idx < matched_vptrees_.size()) {
+        return matched_vptrees_[idx];
+      }
     }
 
     static const std::vector<const Common::PropertyTree*> empty_vector;
@@ -530,10 +564,13 @@ public:
    * @param end_rule_chain_index the end chain index of the rule. (exclusive)
    */
   void clearMatchedVariables(int start_rule_chain_index, int end_rule_chain_index) {
-    for (int i = start_rule_chain_index; i < end_rule_chain_index; ++i) {
-      auto iter = matched_variables_.find(i);
-      if (iter != matched_variables_.end()) {
-        iter->second.clear();
+    if (!has_matched_variables_) {
+      return;
+    }
+    for (int i = std::max(start_rule_chain_index, -1); i < end_rule_chain_index; ++i) {
+      const size_t idx = static_cast<size_t>(i + 1);
+      if (idx < matched_variables_.size()) {
+        matched_variables_[idx].clear();
       }
     }
   }
@@ -544,10 +581,13 @@ public:
    * @param end_rule_chain_index the end chain index of the rule. (exclusive)
    */
   void clearMatchedOPTrees(int start_rule_chain_index, int end_rule_chain_index) {
-    for (int i = start_rule_chain_index; i < end_rule_chain_index; ++i) {
-      auto iter = matched_optrees_.find(i);
-      if (iter != matched_optrees_.end()) {
-        iter->second.clear();
+    if (!has_matched_optrees_) {
+      return;
+    }
+    for (int i = std::max(start_rule_chain_index, -1); i < end_rule_chain_index; ++i) {
+      const size_t idx = static_cast<size_t>(i + 1);
+      if (idx < matched_optrees_.size()) {
+        matched_optrees_[idx].clear();
       }
     }
   }
@@ -558,10 +598,13 @@ public:
    * @param end_rule_chain_index the end chain index of the rule. (exclusive)
    */
   void clearMatchedVPTrees(int start_rule_chain_index, int end_rule_chain_index) {
-    for (int i = start_rule_chain_index; i < end_rule_chain_index; ++i) {
-      auto iter = matched_vptrees_.find(i);
-      if (iter != matched_vptrees_.end()) {
-        iter->second.clear();
+    if (!has_matched_vptrees_) {
+      return;
+    }
+    for (int i = std::max(start_rule_chain_index, -1); i < end_rule_chain_index; ++i) {
+      const size_t idx = static_cast<size_t>(i + 1);
+      if (idx < matched_vptrees_.size()) {
+        matched_vptrees_[idx].clear();
       }
     }
   }
@@ -719,18 +762,18 @@ private:
 
   std::vector<std::string_view> captured_;
 
-  // Stores all matched variables organized by rule chain index.
-  // - Key: rule chain index (-1 for top-level rules, >=0 for chained rules)
-  // - Value: vector of all variables that matched within that specific rule
+  // Stores all matched variables indexed by (rule_chain_index + 1).
+  // - Index 0 for top-level rules (chain_index == -1), >=1 for chained rules.
   // Used by MATCHED_VAR, MATCHED_VARS, MATCHED_VAR_NAME, MATCHED_VARS_NAMES variables.
-  std::unordered_map<RuleChainIndexType, std::vector<MatchedVariable>> matched_variables_;
+  absl::InlinedVector<std::vector<MatchedVariable>, 2> matched_variables_;
+  bool has_matched_variables_{false};
 
-  // Stores all matched PTree nodes organized by rule chain index.
-  // - Key: rule chain index (-1 for top-level rules, >=0 for chained rules)
-  // - Value: vector of all PTree nodes that matched within that specific rule
+  // Stores all matched PTree nodes indexed by (rule_chain_index + 1).
   // Used by MATCHED_OPTREE and MATCHED_VPTREE variables.
-  std::unordered_map<RuleChainIndexType, std::vector<const Common::PropertyTree*>> matched_optrees_;
-  std::unordered_map<RuleChainIndexType, std::vector<const Common::PropertyTree*>> matched_vptrees_;
+  absl::InlinedVector<std::vector<const Common::PropertyTree*>, 2> matched_optrees_;
+  bool has_matched_optrees_{false};
+  absl::InlinedVector<std::vector<const Common::PropertyTree*>, 2> matched_vptrees_;
+  bool has_matched_vptrees_{false};
 
   // Stores all references to property tree nodes.
   std::unordered_map<std::string, const Common::PropertyTree*> tx_references_;

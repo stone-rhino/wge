@@ -297,6 +297,7 @@ int main(int argc, char* argv[]) {
   for (auto& thread : warmup_threads) {
     thread.join();
   }
+  test_count = 0;
 #endif
 
   // Start benchmark

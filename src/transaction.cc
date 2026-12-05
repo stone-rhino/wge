@@ -36,24 +36,20 @@ namespace Wge {
 // To avoid the dynamic memory allocation, we allocate the memory for the variable vector in
 // advance. We assume that the count of variable that the key of varabile contains macro is less
 // than variable_key_with_macro_size.
-constexpr size_t variable_key_with_macro_size = 100;
+constexpr size_t variable_key_with_macro_reserve = 16;
 constexpr int max_capture_size = 100;
 
 Transaction::Transaction(const Engine& engin, std::shared_ptr<Common::PropertyStore> property_store)
     : engine_(engin), property_store_(std::move(property_store)) {
-  for (auto& [ns, size] : engine_.getTxVariableIndexSize()) {
+  const auto& ns_sizes = engine_.getTxVariableIndexSize();
+  tx_variables_.reserve(ns_sizes.size());
+  for (auto& [ns, size] : ns_sizes) {
     auto& tx_var_info = tx_variables_[ns];
-    tx_var_info.variables_.reserve(size + variable_key_with_macro_size);
+    tx_var_info.variables_.reserve(size + variable_key_with_macro_reserve);
     tx_var_info.variables_.resize(size);
-    assert(tx_var_info.variables_.capacity() == size + variable_key_with_macro_size);
-    tx_var_info.local_index_.reserve(variable_key_with_macro_size);
-    tx_var_info.local_index_reverse_.reserve(variable_key_with_macro_size);
   }
 
   captured_.reserve(4);
-  matched_variables_.reserve(4);
-  matched_optrees_.reserve(4);
-  matched_vptrees_.reserve(4);
   transform_cache_.reserve(100);
 }
 
@@ -471,23 +467,53 @@ std::string_view Transaction::getCapture(size_t index) const {
   }
 }
 
-void Transaction::pushMatchedVariable(
-    const Variable::VariableBase* variable, RuleChainIndexType rule_chain_index,
-    const Common::EvaluateElement& original_value, const Common::EvaluateElement& transformed_value,
-    std::string_view captured_value,
-    std::list<const Transformation::TransformBase*>&& transform_list) {
-  auto& variables = matched_variables_.try_emplace(rule_chain_index, std::vector<MatchedVariable>())
-                        .first->second;
-
+void Transaction::pushMatchedVariable(const Variable::VariableBase* variable,
+                                      RuleChainIndexType rule_chain_index,
+                                      const Common::EvaluateElement& original_value,
+                                      const Common::EvaluateElement& transformed_value,
+                                      std::string_view captured_value,
+                                      TransformList&& transform_list) {
+  assert(rule_chain_index >= -1);
+  const size_t idx = static_cast<size_t>(rule_chain_index + 1);
+  if (idx >= matched_variables_.size()) {
+    matched_variables_.resize(idx + 1);
+  }
+  auto& variables = matched_variables_[idx];
   variables.emplace_back(variable, original_value, transformed_value, captured_value,
                          std::move(transform_list));
+  has_matched_variables_ = true;
 
   if (IS_EMPTY_VARIANT(variables.back().transformed_value_.variant_))
     [[unlikely]] {
       auto& transform_value = variables.back().transformed_value_;
-      auto& original_value = variables.back().original_value_;
-      transform_value.variant_ = original_value.variant_;
-      transform_value.variable_sub_name_ = original_value.variable_sub_name_;
+      auto& orig_value = variables.back().original_value_;
+      transform_value.variant_ = orig_value.variant_;
+      transform_value.variable_sub_name_ = orig_value.variable_sub_name_;
+    }
+}
+
+void Transaction::pushMatchedVariable(const Variable::VariableBase* variable,
+                                      RuleChainIndexType rule_chain_index,
+                                      const Common::EvaluateElement& original_value,
+                                      const Common::EvaluateElement& transformed_value,
+                                      std::string_view captured_value,
+                                      const TransformList& transform_list) {
+  assert(rule_chain_index >= -1);
+  const size_t idx = static_cast<size_t>(rule_chain_index + 1);
+  if (idx >= matched_variables_.size()) {
+    matched_variables_.resize(idx + 1);
+  }
+  auto& variables = matched_variables_[idx];
+  variables.emplace_back(variable, original_value, transformed_value, captured_value,
+                         transform_list);
+  has_matched_variables_ = true;
+
+  if (IS_EMPTY_VARIANT(variables.back().transformed_value_.variant_))
+    [[unlikely]] {
+      auto& transform_value = variables.back().transformed_value_;
+      auto& orig_value = variables.back().original_value_;
+      transform_value.variant_ = orig_value.variant_;
+      transform_value.variable_sub_name_ = orig_value.variable_sub_name_;
     }
 }
 
@@ -696,14 +722,33 @@ inline bool Transaction::process(RulePhaseType phase) {
     // Clean the current captured and matched, there are:
     // TX.[0-99], MATCHED_VAR_NAME, MATCHED_VAR, MATCHED_VARS_NAMES, MATCHED_VARS, MATCHED_OPTREE,
     // MATCHED_VPTREE
-    captured_.clear();
-    matched_variables_.clear();
-    matched_optrees_.clear();
-    matched_vptrees_.clear();
+    if (!captured_.empty()) {
+      captured_.clear();
+    }
+    if (has_matched_variables_) {
+      for (auto& vars : matched_variables_) {
+        vars.clear();
+      }
+      has_matched_variables_ = false;
+    }
+    if (has_matched_optrees_) {
+      for (auto& trees : matched_optrees_) {
+        trees.clear();
+      }
+      has_matched_optrees_ = false;
+    }
+    if (has_matched_vptrees_) {
+      for (auto& trees : matched_vptrees_) {
+        trees.clear();
+      }
+      has_matched_vptrees_ = false;
+    }
 
     // Clear the references(matched property trees). Each rule evaluation starts with an empty set
     // of references.
-    tx_references_.clear();
+    if (!tx_references_.empty()) {
+      tx_references_.clear();
+    }
 
     // Evaluate the rule
     auto is_matched = current_rule_->evaluate(*this);
@@ -755,16 +800,16 @@ inline bool Transaction::process(RulePhaseType phase) {
 
 inline std::optional<size_t> Transaction::getLocalVariableIndex(const std::string& ns,
                                                                 const std::string& key) const {
+  auto iter_ns = tx_variables_.find(ns);
+  if (iter_ns == tx_variables_.end() || iter_ns->second.local_index_.empty())
+    [[unlikely]] { return std::nullopt; }
+
   // The key is case insensitive
   std::string less_case_key;
   less_case_key.reserve(key.size());
   for (char c : key) {
     less_case_key.push_back(static_cast<char>(Common::asciiToLower(static_cast<unsigned char>(c))));
   }
-
-  auto iter_ns = tx_variables_.find(ns);
-  if (iter_ns == tx_variables_.end())
-    [[unlikely]] { return std::nullopt; }
 
   auto iter = iter_ns->second.local_index_.find(less_case_key);
   if (iter == iter_ns->second.local_index_.end())

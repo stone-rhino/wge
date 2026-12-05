@@ -20,8 +20,6 @@
  */
 #include "rule.h"
 
-#include <list>
-
 #include "common/assert.h"
 #include "common/log.h"
 #include "common/try.h"
@@ -116,6 +114,30 @@ void Rule::initFlags(const Rule& default_action_rule) {
   multiMatch(default_action_rule.multiMatch() || multiMatch());
 }
 
+void Rule::initEffectiveTransforms(const Rule* default_action_rule) {
+  ASSERT_IS_MAIN_THREAD();
+
+  effective_transforms_.clear();
+  size_t count = transforms_.size();
+  if (!isIgnoreDefaultTransform() && default_action_rule) {
+    count += default_action_rule->transforms().size();
+  }
+  effective_transforms_.reserve(count);
+
+  if (!isIgnoreDefaultTransform() && default_action_rule) {
+    for (const auto& transform : default_action_rule->transforms()) {
+      effective_transforms_.emplace_back(transform.get());
+    }
+  }
+  for (const auto& transform : transforms_) {
+    effective_transforms_.emplace_back(transform.get());
+  }
+
+  if (chain_) {
+    chain_->initEffectiveTransforms(default_action_rule);
+  }
+}
+
 /**
  * The evaluation process is as follows:
  * 1. Evaluate the variables
@@ -161,35 +183,47 @@ bool Rule::evaluate(Transaction& t) const {
       return evaluateWithMultiMatch(t);
     }
 
+  Common::EvaluateResults result;
   Common::EvaluateElement transformed_value;
-  std::list<const Transformation::TransformBase*> transform_list;
+  Transaction::TransformList transform_list;
   Operator::OperatorBase::Results op_results;
+  const bool need_push_matched = isNeedPushMatched();
+  const bool has_transforms = !effective_transforms_.empty();
 
   // Evaluate the variables
   bool rule_matched = false;
   for (auto& var : variables_) {
-    Common::EvaluateResults result;
+    result.clear();
     evaluateVariable(t, var, result);
 
     // Evaluate each variable result
     for (size_t i = 0; i < result.size(); ++i) {
       const Common::EvaluateElement& variable_value = result[i];
-      transformed_value.clear();
-      transform_list.clear();
-      if (IS_STRING_VIEW_VARIANT(variable_value.variant_))
+      bool transformed = false;
+      if (has_transforms && IS_STRING_VIEW_VARIANT(variable_value.variant_))
         [[likely]] {
+          transformed_value.clear();
+          if (need_push_matched) {
+            transform_list.clear();
+          }
           // Evaluate the transformations
-          evaluateTransform(t, var.get(), variable_value, transformed_value, transform_list);
+          transformed = evaluateTransform(t, var.get(), variable_value, transformed_value,
+                                          transform_list, need_push_matched);
         }
+      else if (need_push_matched) {
+        transformed_value.clear();
+        transform_list.clear();
+      }
 
       // Evaluate the operator
       op_results.clear();
-      evaluateOperator(
-          t, transform_list.empty() ? variable_value.variant_ : transformed_value.variant_, var,
-          op_results);
+      evaluateOperator(t, transformed ? transformed_value.variant_ : variable_value.variant_, var,
+                       op_results);
       assert(!op_results.empty());
 
-      for (auto& op_result : op_results) {
+      const size_t op_result_count = op_results.size();
+      for (size_t op_idx = 0; op_idx < op_result_count; ++op_idx) {
+        auto& op_result = op_results[op_idx];
         // If the variable is matched, evaluate the actions
         bool cartesian_matched = false;
         if (op_result.matched_) {
@@ -211,9 +245,16 @@ bool Rule::evaluate(Transaction& t) const {
             }
           }());
 
-          if (isNeedPushMatched()) {
-            t.pushMatchedVariable(var.get(), chain_index_, result[i], transformed_value,
-                                  op_result.capture_, std::move(transform_list));
+          if (need_push_matched) {
+            if (op_idx + 1 == op_result_count)
+              [[likely]] {
+                t.pushMatchedVariable(var.get(), chain_index_, result[i], transformed_value,
+                                      op_result.capture_, std::move(transform_list));
+              }
+            else {
+              t.pushMatchedVariable(var.get(), chain_index_, result[i], transformed_value,
+                                    op_result.capture_, transform_list);
+            }
           }
 
           if (variable_value.ptree_node_) {
@@ -246,7 +287,8 @@ bool Rule::evaluate(Transaction& t) const {
             }
         } else {
           // Evaluate the unmatched branch actions
-          evaluateActions(t, Action::ActionBase::Branch::Unmatched);
+          if (!unmatched_branch_actions_.empty())
+            [[unlikely]] { evaluateActions(t, Action::ActionBase::Branch::Unmatched); }
 
           // If enable unmatched multi chain, evaluate the chained rules every time when the
           // variable is not matched
@@ -409,43 +451,26 @@ void Rule::evaluateVariable(Transaction& t, const std::unique_ptr<Wge::Variable:
   }());
 }
 
-void Rule::evaluateTransform(
-    Transaction& t, const Wge::Variable::VariableBase* var, const Common::EvaluateElement& input,
-    Common::EvaluateElement& output,
-    std::list<const Transformation::TransformBase*>& transform_list) const {
+bool Rule::evaluateTransform(Transaction& t, const Wge::Variable::VariableBase* var,
+                             const Common::EvaluateElement& input, Common::EvaluateElement& output,
+                             Transaction::TransformList& transform_list,
+                             bool record_transforms) const {
   const Common::EvaluateElement* p_input = &input;
+  bool transformed = false;
 
-  // Check if the default transformation should be ignored
-  if (!isIgnoreDefaultTransform())
-    [[unlikely]] {
-      // Check that the default action is defined
-      const Wge::Rule* default_action = t.getEngine().defaultActions(phase_);
-      if (default_action)
-        [[unlikely]] {
-          // Get the default transformation
-          auto& transforms = default_action->transforms();
-
-          // Evaluate the default transformations
-          for (auto& transform : transforms) {
-            bool ret = transform->evaluate(t, var, *p_input, output);
-            if (ret) {
-              transform_list.emplace_back(transform.get());
-              p_input = &output;
-            }
-            WGE_LOG_TRACE("evaluate default transformation: {} {}", transform->name(), ret);
-          }
-        }
-    }
-
-  // Evaluate the action defined transformations
-  for (auto& transform : transforms_) {
+  for (const auto* transform : effective_transforms_) {
     bool ret = transform->evaluate(t, var, *p_input, output);
     if (ret) {
-      transform_list.emplace_back(transform.get());
+      if (record_transforms) {
+        transform_list.emplace_back(transform);
+      }
+      transformed = true;
       p_input = &output;
     }
-    WGE_LOG_TRACE("evaluate action defined transformation: {} {}", transform->name(), ret);
+    WGE_LOG_TRACE("evaluate transformation: {} {}", transform->name(), ret);
   }
+
+  return transformed;
 }
 
 void Rule::evaluateOperator(Transaction& t, const Common::Variant& var_value,
@@ -553,30 +578,18 @@ void Rule::evaluateActions(Transaction& t, Action::ActionBase::Branch branch) co
 // functions have been completed. With multiMatch, variables are checked against the operator
 // before and after every transformation function that changes the input.
 bool Rule::evaluateWithMultiMatch(Transaction& t) const {
-  // Get all of the transformations
-  std::vector<Transformation::TransformBase*> transforms;
-  if (!isIgnoreDefaultTransform()) {
-    const Wge::Rule* default_action = t.getEngine().defaultActions(phase_);
-    if (default_action) {
-      transforms.reserve(default_action->transforms().size());
-      for (auto& transform : default_action->transforms()) {
-        transforms.emplace_back(transform.get());
-      }
-    }
-  }
-  transforms.reserve(transforms.size() + transforms_.size());
-  for (auto& transform : transforms_) {
-    transforms.emplace_back(transform.get());
-  }
+  const auto& transforms = effective_transforms_;
 
+  Common::EvaluateResults result;
   Common::EvaluateElement transformed_value;
-  std::list<const Transformation::TransformBase*> transform_list;
+  Transaction::TransformList transform_list;
   Operator::OperatorBase::Results op_results;
+  const bool need_push_matched = isNeedPushMatched();
 
   // Evaluate the variables
   bool rule_matched = false;
   for (auto& var : variables_) {
-    Common::EvaluateResults result;
+    result.clear();
     evaluateVariable(t, var, result);
 
     size_t curr_transform_index = 0;
@@ -587,7 +600,9 @@ bool Rule::evaluateWithMultiMatch(Transaction& t) const {
       if (evaluated_value == nullptr) {
         evaluated_value = &result[i];
         transformed_value.clear();
-        transform_list.clear();
+        if (need_push_matched) {
+          transform_list.clear();
+        }
       }
 
       // Evaluate the operator
@@ -596,7 +611,9 @@ bool Rule::evaluateWithMultiMatch(Transaction& t) const {
       assert(!op_results.empty());
 
       bool variable_matched = false;
-      for (auto& op_result : op_results) {
+      const size_t op_result_count = op_results.size();
+      for (size_t op_idx = 0; op_idx < op_result_count; ++op_idx) {
+        auto& op_result = op_results[op_idx];
         // If the variable is matched, evaluate the actions
         bool cartesian_matched = false;
         if (op_result.matched_) {
@@ -618,9 +635,16 @@ bool Rule::evaluateWithMultiMatch(Transaction& t) const {
             }
           }());
 
-          if (isNeedPushMatched()) {
-            t.pushMatchedVariable(var.get(), chain_index_, result[i], transformed_value,
-                                  op_result.capture_, std::move(transform_list));
+          if (need_push_matched) {
+            if (op_idx + 1 == op_result_count)
+              [[likely]] {
+                t.pushMatchedVariable(var.get(), chain_index_, result[i], transformed_value,
+                                      op_result.capture_, std::move(transform_list));
+              }
+            else {
+              t.pushMatchedVariable(var.get(), chain_index_, result[i], transformed_value,
+                                    op_result.capture_, transform_list);
+            }
           }
 
           if (evaluated_value->ptree_node_) {
@@ -654,7 +678,8 @@ bool Rule::evaluateWithMultiMatch(Transaction& t) const {
             }
         } else {
           // Evaluate the unmatched branch actions
-          evaluateActions(t, Action::ActionBase::Branch::Unmatched);
+          if (!unmatched_branch_actions_.empty())
+            [[unlikely]] { evaluateActions(t, Action::ActionBase::Branch::Unmatched); }
 
           // If enable unmatched multi chain, evaluate the chained rules every time when the
           // variable is not matched
@@ -705,7 +730,9 @@ bool Rule::evaluateWithMultiMatch(Transaction& t) const {
               evaluated_value = nullptr;
             } else {
               evaluated_value = &transformed_value;
-              transform_list.emplace_back(transforms[curr_transform_index - 1]);
+              if (need_push_matched) {
+                transform_list.emplace_back(transforms[curr_transform_index - 1]);
+              }
             }
           }
         else {

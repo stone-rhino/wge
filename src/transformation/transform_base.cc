@@ -50,9 +50,9 @@ bool TransformBase::evaluate(Transaction& t, const Variable::VariableBase* varia
           name());
 
       // The transformation has been evaluated before.
-      if (iter->second)
+      if (!IS_EMPTY_VARIANT(iter->second))
         [[likely]] {
-          output.variant_ = iter->second->variant_;
+          output.variant_ = iter->second;
           output.variable_sub_name_ = input.variable_sub_name_;
           output.ptree_node_ = input.ptree_node_;
           return true;
@@ -66,14 +66,14 @@ bool TransformBase::evaluate(Transaction& t, const Variable::VariableBase* varia
   std::string output_buffer;
   bool ret = evaluate(input_data_view, output_buffer);
   if (ret) {
-    auto iter_transform_result =
-        transform_cache.emplace(cache_key, t.internString(std::move(output_buffer))).first;
-    output.variant_ = iter_transform_result->second->variant_;
+    std::string_view interned = t.internString(std::move(output_buffer));
+    transform_cache.emplace(cache_key, interned);
+    output.variant_ = interned;
     output.variable_sub_name_ = input.variable_sub_name_;
     output.ptree_node_ = input.ptree_node_;
   } else {
-    // Store nullopt to indicate failure
-    transform_cache.emplace(cache_key, std::nullopt);
+    // Store EMPTY_VARIANT to cache a no-op/failed transformation
+    transform_cache.emplace(cache_key, EMPTY_VARIANT);
   }
 
   return ret;
