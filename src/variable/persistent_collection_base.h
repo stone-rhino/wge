@@ -50,7 +50,7 @@ protected:
     int64_t count = 0;
     switch (subNameType()) {
       [[likely]] case SubNameType::Literal : {
-        auto& value = get(t, sub_name_);
+        Common::Variant value = get(t, sub_name_);
         if (!IS_EMPTY_VARIANT(value)) {
           ++count;
         }
@@ -76,7 +76,7 @@ protected:
         assert(IS_STRING_VIEW_VARIANT(r.variant_));
         if (IS_STRING_VIEW_VARIANT(r.variant_)) {
           std::string_view sub_name = std::get<std::string_view>(r.variant_);
-          auto& value = get(t, std::string(sub_name.data(), sub_name.size()));
+          Common::Variant value = get(t, sub_name);
           if (!IS_EMPTY_VARIANT(value))
             [[likely]] { ++count; }
         }
@@ -94,7 +94,13 @@ protected:
     auto main_name = mainName();
     travel(t, [&](const std::string& key, const Common::Variant& value) {
       if (!hasExceptVariable(t, main_name, key))
-        [[likely]] { result.emplace_back(value, key); }
+        [[likely]] {
+          Common::Variant owned_value = value;
+          if (IS_STRING_VIEW_VARIANT(value)) {
+            owned_value = t.internString(std::string(std::get<std::string_view>(value)));
+          }
+          result.emplace_back(owned_value, t.internString(std::string(key)));
+        }
       return true;
     });
   }
@@ -102,7 +108,7 @@ protected:
   void evaluateSpecify(Transaction& t, Common::EvaluateResults& result) const override {
     switch (subNameType()) {
       [[likely]] case SubNameType::Literal : {
-        auto& value = get(t, sub_name_);
+        Common::Variant value = get(t, sub_name_);
         if (!IS_EMPTY_VARIANT(value))
           [[likely]] { result.emplace_back(value); }
       }
@@ -114,7 +120,11 @@ protected:
         if (!hasExceptVariable(t, main_name, key))
           [[likely]] {
             if (match(key)) {
-              result.emplace_back(value, key);
+              Common::Variant owned_value = value;
+              if (IS_STRING_VIEW_VARIANT(value)) {
+                owned_value = t.internString(std::string(std::get<std::string_view>(value)));
+              }
+              result.emplace_back(owned_value, t.internString(std::string(key)));
             }
           }
         return true;
@@ -127,7 +137,7 @@ protected:
         assert(IS_STRING_VIEW_VARIANT(r.variant_));
         if (IS_STRING_VIEW_VARIANT(r.variant_)) {
           std::string_view sub_name = std::get<std::string_view>(r.variant_);
-          auto& value = get(t, std::string(sub_name.data(), sub_name.size()));
+          Common::Variant value = get(t, sub_name);
           if (!IS_EMPTY_VARIANT(value))
             [[likely]] { result.emplace_back(value); }
         }
@@ -159,14 +169,18 @@ public:
     }
   }
 
-  const Common::Variant& get(Transaction& t, const std::string& key) const {
+  Common::Variant get(Transaction& t, std::string_view key) const {
     std::string_view collection_name = t.getPersistentStorageKey(type_);
     auto collection = t.getEngine().storage().collection(type_, collection_name);
     if (collection) {
-      return collection->get(key);
-    } else {
-      return EMPTY_VARIANT;
+      auto stored = collection->get(key);
+      if (std::holds_alternative<int64_t>(stored)) {
+        return std::get<int64_t>(stored);
+      } else if (std::holds_alternative<std::string>(stored)) {
+        return t.internString(std::move(std::get<std::string>(stored)));
+      }
     }
+    return EMPTY_VARIANT;
   }
 
 private:

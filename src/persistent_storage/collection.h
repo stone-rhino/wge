@@ -23,7 +23,9 @@
 #include <functional>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <unordered_map>
+#include <variant>
 
 #include <stdint.h>
 
@@ -32,6 +34,9 @@
 namespace Wge {
 namespace PersistentStorage {
 class Collection {
+public:
+  using StoredVariant = std::variant<std::monostate, int64_t, std::string>;
+
 public:
   Collection();
 
@@ -46,15 +51,18 @@ public:
   /**
    * Get a value from the collection by key.
    * @param key Specifies the key to get
-   * @return The value associated with the key
+   * @return An owned copy of the value associated with the key
    */
-  const Common::Variant& get(const std::string& key) const;
+  StoredVariant get(std::string_view key) const;
 
   /**
    * Get the number of key/value pairs in the collection.
    * @return The number of key/value pairs in the collection.
    */
-  size_t size() const { return kv_.size(); }
+  size_t size() const {
+    std::lock_guard<std::mutex> lock(kv_mutex_);
+    return kv_.size();
+  }
 
   /**
    * Iterate over all key/value pairs in the collection.
@@ -107,13 +115,20 @@ public:
   uint64_t updateRate() const;
 
 private:
-  time_t create_time_;
-  bool is_new_{false};
-  time_t last_update_time_;
-  uint32_t timeout_{3600};
-  uint64_t update_counter_;
+  struct TransparentStringHash {
+    using is_transparent = void;
+    size_t operator()(std::string_view sv) const noexcept {
+      return std::hash<std::string_view>{}(sv);
+    }
+  };
 
-  std::unordered_map<std::string, Common::EvaluateElement> kv_;
+  time_t create_time_{0};
+  bool is_new_{false};
+  time_t last_update_time_{0};
+  uint32_t timeout_{3600};
+  uint64_t update_counter_{0};
+
+  std::unordered_map<std::string, StoredVariant, TransparentStringHash, std::equal_to<>> kv_;
   mutable std::mutex kv_mutex_;
 };
 } // namespace PersistentStorage

@@ -21,7 +21,11 @@
 #pragma once
 
 #include <array>
-#include <mutex>
+#include <functional>
+#include <shared_mutex>
+#include <string>
+#include <string_view>
+#include <unordered_map>
 
 #include "collection.h"
 
@@ -62,10 +66,17 @@ public:
   Collection* collection(Type type, std::string_view collection_name);
 
 private:
-  std::array<std::unordered_map<std::string_view, Collection>,
+  struct TransparentStringHash {
+    using is_transparent = void;
+    size_t operator()(std::string_view sv) const noexcept {
+      return std::hash<std::string_view>{}(sv);
+    }
+  };
+
+  std::array<std::unordered_map<std::string, Collection, TransparentStringHash, std::equal_to<>>,
              static_cast<size_t>(Type::SizeOfType)>
       collections_;
-  std::array<std::mutex, static_cast<size_t>(Type::SizeOfType)> collections_mutex_;
+  std::array<std::shared_mutex, static_cast<size_t>(Type::SizeOfType)> collections_mutex_;
 };
 } // namespace PersistentStorage
 } // namespace Wge

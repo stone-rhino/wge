@@ -24,32 +24,44 @@
 
 namespace Wge {
 namespace PersistentStorage {
-Collection::Collection() { create_time_ = ::time(nullptr); }
+Collection::Collection() : create_time_(::time(nullptr)), last_update_time_(create_time_) {}
 
 void Collection::set(const std::string& key, const Common::Variant& value) {
   std::lock_guard<std::mutex> lock(kv_mutex_);
 
-  auto iter = kv_.try_emplace(key).first;
-  iter->second.variant_ = value;
+  StoredVariant stored_value;
+  if (IS_INT_VARIANT(value)) {
+    stored_value = std::get<int64_t>(value);
+  } else if (IS_STRING_VIEW_VARIANT(value)) {
+    stored_value = std::string(std::get<std::string_view>(value));
+  }
+
+  kv_[key] = std::move(stored_value);
   last_update_time_ = ::time(nullptr);
   ++update_counter_;
 }
 
-const Common::Variant& Collection::get(const std::string& key) const {
+Collection::StoredVariant Collection::get(std::string_view key) const {
   std::lock_guard<std::mutex> lock(kv_mutex_);
   auto iter = kv_.find(key);
   if (iter != kv_.end()) {
-    return iter->second.variant_;
+    return iter->second;
   }
 
-  return EMPTY_VARIANT;
+  return std::monostate{};
 }
 
 void Collection::travel(
     std::function<bool(const std::string&, const Common::Variant&)> func) const {
   std::lock_guard<std::mutex> lock(kv_mutex_);
   for (const auto& [key, value] : kv_) {
-    if (!func(key, value.variant_)) {
+    Common::Variant view_variant;
+    if (std::holds_alternative<int64_t>(value)) {
+      view_variant = std::get<int64_t>(value);
+    } else if (std::holds_alternative<std::string>(value)) {
+      view_variant = std::string_view(std::get<std::string>(value));
+    }
+    if (!func(key, view_variant)) {
       break;
     }
   }

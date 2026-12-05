@@ -20,6 +20,8 @@
  */
 #include "storage.h"
 
+#include <mutex>
+
 namespace Wge {
 namespace PersistentStorage {
 
@@ -34,14 +36,25 @@ void Storage::storeToFile(const std::string& file) {
 }
 
 void Storage::initCollection(Type type, std::string_view collection_name) {
-  std::lock_guard<std::mutex> lock(collections_mutex_[static_cast<size_t>(type)]);
-  collections_[static_cast<size_t>(type)].try_emplace(collection_name);
+  auto& collections = collections_[static_cast<size_t>(type)];
+  auto& mutex = collections_mutex_[static_cast<size_t>(type)];
+  {
+    std::shared_lock<std::shared_mutex> lock(mutex);
+    if (collections.find(collection_name) != collections.end()) {
+      return;
+    }
+  }
+  std::unique_lock<std::shared_mutex> lock(mutex);
+  if (collections.find(collection_name) == collections.end()) {
+    collections.try_emplace(std::string(collection_name));
+  }
 }
 
 Collection* Storage::collection(Type type, std::string_view collection_name) {
-  std::lock_guard<std::mutex> lock(collections_mutex_[static_cast<size_t>(type)]);
-  auto iter = collections_[static_cast<size_t>(type)].find(collection_name);
-  if (iter != collections_[static_cast<size_t>(type)].end()) {
+  std::shared_lock<std::shared_mutex> lock(collections_mutex_[static_cast<size_t>(type)]);
+  auto& collections = collections_[static_cast<size_t>(type)];
+  auto iter = collections.find(collection_name);
+  if (iter != collections.end()) {
     return &iter->second;
   }
 
