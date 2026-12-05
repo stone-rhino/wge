@@ -54,7 +54,7 @@ Transaction::Transaction(const Engine& engin, std::shared_ptr<Common::PropertySt
   }
 
   captured_.reserve(4);
-  transform_cache_.reserve(256);
+  transform_cache_.reserve(64);
 }
 
 Transaction::~Transaction() = default;
@@ -892,11 +892,11 @@ inline size_t Transaction::getOrCreateLocalVariableIndex(const std::string& ns,
   return iter->second;
 }
 
-void Transaction::initCookies() const {
-  if (cookies_.has_value())
+void Transaction::initCookiesList() const {
+  if (cookies_list_.has_value())
     [[likely]] { return; }
 
-  cookies_.emplace();
+  cookies_list_.emplace();
 
   if (!extractor_.request_header_find_) {
     return;
@@ -905,7 +905,7 @@ void Transaction::initCookies() const {
   // Get the cookies from the request headers
   std::vector<std::string_view> result = extractor_.request_header_find_("cookie");
 
-  // Parse the cookies
+  // Parse the cookies into a contiguous vector
   for (auto& cookies : result) {
     size_t begin = 0;
     size_t end = 0;
@@ -916,11 +916,22 @@ void Transaction::initCookies() const {
       if (pos != std::string_view::npos) {
         std::string_view key = Common::trim(cookie.substr(0, pos));
         std::string_view value = Common::trim(cookie.substr(pos + 1));
-        cookies_->emplace(key, value);
-        cookies_list_.emplace_back(key, value);
+        cookies_list_->emplace_back(key, value);
       }
       begin = end + 1;
     }
+  }
+}
+
+void Transaction::initCookies() const {
+  if (cookies_.has_value())
+    [[likely]] { return; }
+
+  initCookiesList();
+  cookies_.emplace();
+  cookies_->reserve(cookies_list_->size());
+  for (const auto& [key, value] : *cookies_list_) {
+    cookies_->emplace(key, value);
   }
 }
 

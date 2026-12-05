@@ -27,6 +27,7 @@
 
 #include "../common/assert.h"
 #include "../common/evaluate_result.h"
+#include "../common/string.h"
 #include "../common/variant.h"
 #include "../http_extractor.h"
 #include "../transaction.h"
@@ -48,9 +49,12 @@ namespace Variable {
 class VariableBase {
 public:
   VariableBase(std::string&& sub_name, bool is_not, bool is_counter)
-      : sub_name_(std::move(sub_name)), is_not_(is_not), is_counter_(is_counter) {
+      : sub_name_(std::move(sub_name)), is_not_(is_not), is_counter_(is_counter),
+        eval_mode_(static_cast<uint8_t>((is_counter ? 2 : 0) | (sub_name_.empty() ? 0 : 1))) {
     // The name of variable is case-insensitive.
-    std::transform(sub_name_.begin(), sub_name_.end(), sub_name_.begin(), ::tolower);
+    for (char& c : sub_name_) {
+      c = static_cast<char>(Common::asciiToLower(static_cast<unsigned char>(c)));
+    }
   }
   virtual ~VariableBase() = default;
 
@@ -61,20 +65,22 @@ public:
    * @param result the result of the evaluation.
    */
   void evaluate(Transaction& t, Common::EvaluateResults& result) const {
-    if (is_counter_)
-      [[unlikely]] {
-        if (sub_name_.empty()) {
-          evaluateCollectionCounter(t, result);
-        } else {
-          evaluateSpecifyCounter(t, result);
-        }
-      }
-    else {
-      if (sub_name_.empty())
-        [[likely]] { evaluateCollection(t, result); }
-      else {
-        evaluateSpecify(t, result);
-      }
+    switch (eval_mode_) {
+    case 0:
+      evaluateCollection(t, result);
+      break;
+    case 1:
+      evaluateSpecify(t, result);
+      break;
+    case 2:
+      evaluateCollectionCounter(t, result);
+      break;
+    case 3:
+      evaluateSpecifyCounter(t, result);
+      break;
+    default:
+      UNREACHABLE();
+      break;
     }
   }
 
@@ -137,6 +143,7 @@ protected:
   std::string sub_name_;
   bool is_not_;
   bool is_counter_;
+  uint8_t eval_mode_;
 };
 } // namespace Variable
 } // namespace Wge

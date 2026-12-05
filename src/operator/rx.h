@@ -80,73 +80,93 @@ public:
 
 public:
   void evaluate(Transaction& t, const Common::Variant& operand, Results& results) const override {
+    if (!macro_)
+      [[likely]] {
+        if (std::holds_alternative<std::string_view>(operand))
+          [[likely]] { evaluateWithScanner(t, std::get<std::string_view>(operand), scanner_, results); }
+        else {
+          results.emplace_back(false);
+        }
+        return;
+      }
+
     performComparison<std::string_view, std::string_view>(
         t, operand, literal_value_, results,
         [](Transaction& t, std::string_view left_operand, std::string_view right_operand,
            Results& results, void* user_data) {
           const Rx* obj = reinterpret_cast<const Rx*>(user_data);
-          const Scanner* scanner = &obj->scanner_;
           std::shared_ptr<Scanner> macro_scanner;
-
-          // If there is a macro, expand it and create or reuse a bounded cached scanner.
-          if (obj->macro_)
-            [[unlikely]] {
-              RxMacroCacheKey cache_key{std::string(right_operand), obj->capture_};
-              macro_scanner_cache_.access(
-                  cache_key,
-                  [&](std::shared_ptr<Scanner>& cached) { macro_scanner = cached; },
-                  [&]() {
-                    return std::make_shared<Scanner>(obj->createScanner(right_operand));
-                  });
-              scanner = macro_scanner.get();
-            }
-
-          // Fast path when capture is disabled: run single-pass zero-allocation boolean match.
-          if (!obj->capture_)
-            [[likely]] {
-              bool matched = std::visit(
-                  [&](auto&& arg) -> bool {
-                    using T = std::decay_t<decltype(arg)>;
-                    if constexpr (std::is_same_v<T, std::unique_ptr<Common::Pcre::Scanner>>) {
-                      if (t.getEngine().config().pcre_match_limit_) {
-                        arg->setMatchLimit(t.getEngine().config().pcre_match_limit_);
-                      }
-                    }
-                    return arg->match(left_operand);
-                  },
-                  *scanner);
-              results.emplace_back(matched);
-              return;
-            }
-
-          auto& result = t.getRxMatchScratch();
-          result.clear();
-          std::visit(
-              [&](auto&& arg) {
-                using T = std::decay_t<decltype(arg)>;
-                if constexpr (std::is_same_v<T, std::unique_ptr<Common::Pcre::Scanner>>) {
-                  if (t.getEngine().config().pcre_match_limit_) {
-                    arg->setMatchLimit(t.getEngine().config().pcre_match_limit_);
-                  }
-                }
-                arg->match(left_operand, result);
-              },
-              *scanner);
-
-          if (!result.empty()) {
-            for (const auto& [from, to] : result) {
-              if (from <= to && to <= left_operand.size()) {
-                results.emplace_back(true,
-                                     std::string_view{left_operand.data() + from, to - from});
-              } else {
-                results.emplace_back(true, std::string_view{});
-              }
-            }
-          } else {
-            results.emplace_back(false);
-          }
+          RxMacroCacheKey cache_key{std::string(right_operand), obj->capture_};
+          macro_scanner_cache_.access(
+              cache_key, [&](std::shared_ptr<Scanner>& cached) { macro_scanner = cached; },
+              [&]() { return std::make_shared<Scanner>(obj->createScanner(right_operand)); });
+          obj->evaluateWithScanner(t, left_operand, *macro_scanner, results);
         },
         const_cast<Rx*>(this));
+  }
+
+private:
+  inline void evaluateWithScanner(Transaction& t, std::string_view left_operand,
+                                  const Scanner& scanner, Results& results) const {
+    if (!capture_)
+      [[likely]] {
+        bool matched = false;
+        switch (scanner.index()) {
+        case 0:
+          matched = std::get<0>(scanner)->match(left_operand);
+          break;
+        case 1: {
+          auto& pcre = std::get<1>(scanner);
+          if (t.getEngine().config().pcre_match_limit_) {
+            pcre->setMatchLimit(t.getEngine().config().pcre_match_limit_);
+          }
+          matched = pcre->match(left_operand);
+        } break;
+        case 2:
+          matched = std::get<2>(scanner)->match(left_operand);
+          break;
+        default:
+          UNREACHABLE();
+          break;
+        }
+        results.emplace_back(matched);
+        return;
+      }
+
+    auto& result = t.getRxMatchScratch();
+    result.clear();
+    switch (scanner.index()) {
+    case 0:
+      std::get<0>(scanner)->match(left_operand, result);
+      break;
+    case 1: {
+      auto& pcre = std::get<1>(scanner);
+      if (t.getEngine().config().pcre_match_limit_) {
+        pcre->setMatchLimit(t.getEngine().config().pcre_match_limit_);
+      }
+      pcre->match(left_operand, result);
+    } break;
+    case 2:
+      std::get<2>(scanner)->match(left_operand, result);
+      break;
+    default:
+      UNREACHABLE();
+      break;
+    }
+
+    if (!result.empty())
+      [[unlikely]] {
+        for (const auto& [from, to] : result) {
+          if (from <= to && to <= left_operand.size()) {
+            results.emplace_back(true, std::string_view{left_operand.data() + from, to - from});
+          } else {
+            results.emplace_back(true, std::string_view{});
+          }
+        }
+      }
+    else {
+      results.emplace_back(false);
+    }
   }
 
 public:

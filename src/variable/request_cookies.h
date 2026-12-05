@@ -45,9 +45,7 @@ protected:
 
 protected:
   void evaluateCollectionCounter(Transaction& t, Common::EvaluateResults& result) const override {
-    const std::unordered_multimap<std::string_view, std::string_view>& cookies = t.getCookies();
-
-    result.emplace_back(static_cast<int64_t>(cookies.size()));
+    result.emplace_back(static_cast<int64_t>(t.getCookiesList().size()));
   }
 
   void evaluateSpecifyCounter(Transaction& t, Common::EvaluateResults& result) const override {

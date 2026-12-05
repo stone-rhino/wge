@@ -300,8 +300,8 @@ public:
     return *cookies_;
   }
   const std::vector<std::pair<std::string_view, std::string_view>>& getCookiesList() const {
-    initCookies();
-    return cookies_list_;
+    initCookiesList();
+    return *cookies_list_;
   }
   const std::vector<std::pair<std::string_view, std::string_view>>& getRequestHeadersList() const {
     initRequestHeadersList();
@@ -808,6 +808,7 @@ private:
   inline std::optional<size_t> getLocalVariableIndex(const std::string& ns,
                                                      const std::string& key) const;
   inline size_t getOrCreateLocalVariableIndex(const std::string& ns, const std::string& key);
+  void initCookiesList() const;
   void initCookies() const;
   void initRequestHeadersList() const;
   void initResponseHeadersList() const;
@@ -828,7 +829,7 @@ private:
   Common::Ragel::Json body_json_;
   std::string req_body_error_msg_;
   mutable std::optional<std::unordered_multimap<std::string_view, std::string_view>> cookies_;
-  mutable std::vector<std::pair<std::string_view, std::string_view>> cookies_list_;
+  mutable std::optional<std::vector<std::pair<std::string_view, std::string_view>>> cookies_list_;
   mutable std::optional<std::vector<std::pair<std::string_view, std::string_view>>>
       request_headers_list_;
   mutable std::optional<std::vector<std::pair<std::string_view, std::string_view>>>
