@@ -191,6 +191,8 @@ bool Rule::evaluate(Transaction& t) const {
   Operator::OperatorBase::Results op_results;
   const bool need_push_matched = isNeedPushMatched();
   const bool has_transforms = !effective_transforms_.empty();
+  const bool has_unmatched_work =
+      !unmatched_branch_actions_.empty() || (chain_ && unmatchedMultiChain()) || allMatch();
 
   // Evaluate the variables
   bool rule_matched = false;
@@ -224,6 +226,9 @@ bool Rule::evaluate(Transaction& t) const {
       assert(!op_results.empty());
 
       const size_t op_result_count = op_results.size();
+      if (op_result_count == 1 && !op_results[0].matched_ && !has_unmatched_work)
+        [[likely]] { continue; }
+
       for (size_t op_idx = 0; op_idx < op_result_count; ++op_idx) {
         auto& op_result = op_results[op_idx];
         // If the variable is matched, evaluate the actions
@@ -478,21 +483,53 @@ bool Rule::evaluateTransform(Transaction& t, const Wge::Variable::VariableBase* 
 void Rule::evaluateOperator(Transaction& t, const Common::Variant& var_value,
                             const std::unique_ptr<Wge::Variable::VariableBase>& var,
                             Operator::OperatorBase::Results& results) const {
+  if (operators_.size() == 1 && t.getAdditionalCond() == nullptr)
+    [[likely]] {
+      const auto& op = operators_[0];
+      op->evaluate(t, var_value, results);
+      const bool is_not = op->isNot();
+      if (results.size() == 1)
+        [[likely]] {
+          auto& elem = results[0];
+          elem.matched_ ^= is_not;
+          if (elem.matched_ && !elem.capture_.empty())
+            [[unlikely]] { t.setCapture(0, elem.capture_); }
+        }
+      else {
+        size_t capture_index = 0;
+        for (auto& elem : results) {
+          elem.matched_ ^= is_not;
+          if (elem.matched_ && !elem.capture_.empty()) {
+            t.setCapture(capture_index++, elem.capture_);
+          }
+        }
+      }
+      WGE_LOG_TRACE([&]() {
+        return std::format("evaluate operator: {}@{} {}", op->isNot() ? "!" : "", op->name(),
+                           op->macro() ? op->macro()->literalValue() : op->literalValue());
+      }());
+      return;
+    }
+
   std::optional<bool> additional_cond_matched;
   size_t index = 0;
+  bool any_matched = false;
   for (auto& op : operators_) {
     op->evaluate(t, var_value, results);
     for (; index < results.size(); ++index) {
       results[index].matched_ ^= op->isNot();
-      // Call additional condition if defined and just call once
-      if (results[index].matched_ && t.getAdditionalCond() &&
-          !additional_cond_matched.has_value() && IS_STRING_VIEW_VARIANT(var_value)) {
-        additional_cond_matched =
-            t.getAdditionalCond()(*this, *var.get(), std::get<std::string_view>(var_value),
-                                  t.getAdditionalCondUserdata());
-        WGE_LOG_TRACE("call additional condition: {}", *additional_cond_matched);
-        if (*additional_cond_matched == false) {
-          break;
+      if (results[index].matched_) {
+        any_matched = true;
+        // Call additional condition if defined and just call once
+        if (t.getAdditionalCond() && !additional_cond_matched.has_value() &&
+            IS_STRING_VIEW_VARIANT(var_value)) {
+          additional_cond_matched =
+              t.getAdditionalCond()(*this, *var.get(), std::get<std::string_view>(var_value),
+                                    t.getAdditionalCondUserdata());
+          WGE_LOG_TRACE("call additional condition: {}", *additional_cond_matched);
+          if (*additional_cond_matched == false) {
+            break;
+          }
         }
       }
     }
@@ -500,17 +537,21 @@ void Rule::evaluateOperator(Transaction& t, const Common::Variant& var_value,
     if (additional_cond_matched.has_value() && *additional_cond_matched == false) {
       results.resize(1);
       results.front().matched_ = false;
+      any_matched = false;
       break;
     }
   }
 
   // Set the captured strings to the transaction
-  size_t capture_index = 0;
-  for (auto& element : results) {
-    if (element.matched_ && !element.capture_.empty()) {
-      t.setCapture(capture_index++, element.capture_);
+  if (any_matched)
+    [[unlikely]] {
+      size_t capture_index = 0;
+      for (auto& element : results) {
+        if (element.matched_ && !element.capture_.empty()) {
+          t.setCapture(capture_index++, element.capture_);
+        }
+      }
     }
-  }
 
   WGE_LOG_TRACE([&]() {
     std::string operators_str;

@@ -53,8 +53,6 @@ Transaction::Transaction(const Engine& engin, std::shared_ptr<Common::PropertySt
     tx_var_info.variables_.reserve(size + variable_key_with_macro_reserve);
     tx_var_info.variables_.resize(size);
   }
-
-  transform_cache_.reserve(64);
 }
 
 Transaction::~Transaction() = default;
@@ -476,6 +474,7 @@ void Transaction::setCapture(size_t index, std::string_view value) {
         captured_.resize(index + 1);
       }
       captured_[index] = value;
+      rule_dirty_flags_ |= kDirtyCaptured;
     }
 }
 
@@ -504,7 +503,7 @@ void Transaction::pushMatchedVariable(const Variable::VariableBase* variable,
   auto& variables = matched_variables_[idx];
   variables.emplace_back(variable, original_value, transformed_value, captured_value,
                          std::move(transform_list));
-  has_matched_variables_ = true;
+  rule_dirty_flags_ |= kDirtyMatchedVars;
 
   if (IS_EMPTY_VARIANT(variables.back().transformed_value_.variant_))
     [[unlikely]] {
@@ -529,7 +528,7 @@ void Transaction::pushMatchedVariable(const Variable::VariableBase* variable,
   auto& variables = matched_variables_[idx];
   variables.emplace_back(variable, original_value, transformed_value, captured_value,
                          transform_list);
-  has_matched_variables_ = true;
+  rule_dirty_flags_ |= kDirtyMatchedVars;
 
   if (IS_EMPTY_VARIANT(variables.back().transformed_value_.variant_))
     [[unlikely]] {
@@ -571,31 +570,39 @@ void Transaction::removeRuleTarget(
     if (rule_set.empty())
       [[likely]] { continue; }
 
-    // Mark the variables of the rules as removed in a compact inline list with a 64-bit bloom
-    // filter to avoid allocating per-rule hash sets across the whole phase.
     for (auto& rule : rule_set) {
       assert(rule->index() != -1);
-      removed_rule_bloom_ |= ruleBloomBit(rule);
+      auto& list = removed_rule_targets_[rule];
       for (auto& variable : variables) {
-        removed_rule_targets_.emplace_back(RemovedRuleTarget{rule, variable->fullName()});
+        list.emplace_back(variable->fullName());
       }
     }
   }
 
-  if (removed_rule_bloom_ != 0 && current_rule_ != nullptr) {
-    current_rule_has_removed_targets_ = (removed_rule_bloom_ & ruleBloomBit(current_rule_)) != 0;
+  if (current_rule_ != nullptr && !removed_rule_targets_.empty()) {
+    auto it = removed_rule_targets_.find(current_rule_);
+    current_rule_removed_targets_ = (it != removed_rule_targets_.end()) ? &it->second : nullptr;
   }
 }
 
 bool Transaction::isRuleTargetRemoved(const Rule* rule, Variable::FullName full_name) const {
-  if (removed_rule_bloom_ == 0 || (removed_rule_bloom_ & ruleBloomBit(rule)) == 0)
+  const RemovedTargetList* list = nullptr;
+  if (rule == current_rule_)
+    [[likely]] { list = current_rule_removed_targets_; }
+  else if (!removed_rule_targets_.empty()) {
+    auto it = removed_rule_targets_.find(rule);
+    if (it != removed_rule_targets_.end()) {
+      list = &it->second;
+    }
+  }
+
+  if (!list)
     [[likely]] { return false; }
 
-  for (const auto& entry : removed_rule_targets_) {
-    if (entry.rule_ == rule && entry.full_name_.main_name_ == full_name.main_name_) {
-      if (entry.full_name_.sub_name_.empty() || entry.full_name_.sub_name_ == full_name.sub_name_)
-        [[unlikely]] { return true; }
-    }
+  for (const auto& removed : *list) {
+    if (removed.main_name_ == full_name.main_name_ &&
+        (removed.sub_name_.empty() || removed.sub_name_ == full_name.sub_name_))
+      [[unlikely]] { return true; }
   }
 
   return false;
@@ -732,34 +739,32 @@ inline bool Transaction::process(RulePhaseType phase) {
 
     // Clean the current captured and matched, there are:
     // TX.[0-99], MATCHED_VAR_NAME, MATCHED_VAR, MATCHED_VARS_NAMES, MATCHED_VARS, MATCHED_OPTREE,
-    // MATCHED_VPTREE
-    if (!captured_.empty()) {
-      captured_.clear();
-    }
-    if (has_matched_variables_) {
-      for (auto& vars : matched_variables_) {
-        vars.clear();
+    // MATCHED_VPTREE, and tx_references_.
+    if (rule_dirty_flags_ != 0)
+      [[unlikely]] {
+        if (rule_dirty_flags_ & kDirtyCaptured) {
+          captured_.clear();
+        }
+        if (rule_dirty_flags_ & kDirtyMatchedVars) {
+          for (auto& vars : matched_variables_) {
+            vars.clear();
+          }
+        }
+        if (rule_dirty_flags_ & kDirtyMatchedOP) {
+          for (auto& trees : matched_optrees_) {
+            trees.clear();
+          }
+        }
+        if (rule_dirty_flags_ & kDirtyMatchedVP) {
+          for (auto& trees : matched_vptrees_) {
+            trees.clear();
+          }
+        }
+        if (rule_dirty_flags_ & kDirtyRefs) {
+          tx_references_.clear();
+        }
+        rule_dirty_flags_ = 0;
       }
-      has_matched_variables_ = false;
-    }
-    if (has_matched_optrees_) {
-      for (auto& trees : matched_optrees_) {
-        trees.clear();
-      }
-      has_matched_optrees_ = false;
-    }
-    if (has_matched_vptrees_) {
-      for (auto& trees : matched_vptrees_) {
-        trees.clear();
-      }
-      has_matched_vptrees_ = false;
-    }
-
-    // Clear the references(matched property trees). Each rule evaluation starts with an empty set
-    // of references.
-    if (!tx_references_.empty()) {
-      tx_references_.clear();
-    }
 
     // Evaluate the rule
     auto is_matched = current_rule_->evaluate(*this);

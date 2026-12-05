@@ -22,6 +22,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstring>
 #include <forward_list>
 #include <functional>
 #include <memory>
@@ -36,6 +37,7 @@
 #include <boost/unordered/unordered_flat_map.hpp>
 #include <boost/unordered/unordered_flat_set.hpp>
 
+#include "common/empty_string.h"
 #include "common/evaluate_result.h"
 #include "common/property_store.h"
 #include "common/property_tree.h"
@@ -140,29 +142,69 @@ public:
           transform_list_(transform_list) {}
   };
 
-  struct TransformCacheKey {
-    const char* data_;
-    uint64_t size_and_id_;
-
-    TransformCacheKey(std::string_view input_data_view, uint8_t transform_id)
-        : data_(input_data_view.data()),
-          size_and_id_((static_cast<uint64_t>(input_data_view.size()) << 8) | transform_id) {}
-
-    bool operator==(const TransformCacheKey& other) const {
-      return data_ == other.data_ && size_and_id_ == other.size_and_id_;
-    }
-
-    friend size_t hash_value(const TransformCacheKey& key) {
-      uint64_t h1 = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(key.data_));
-      uint64_t h = (h1 * 0x9e3779b97f4a7c15ULL) ^ (key.size_and_id_ * 0xbf58476d1ce4e5b9ULL);
-      h ^= h >> 30;
-      return static_cast<size_t>(h);
-    }
-  };
-
+  // Zero-allocation 64-set x 2-way (128-slot) inline memoization cache for transformations.
   // Default-constructed string_view (data() == nullptr) caches a no-op/failed transformation;
   // non-null string_view caches the interned transformed value.
-  using TransformCache = boost::unordered_flat_map<TransformCacheKey, std::string_view>;
+  class InlineTransformCache {
+  public:
+    static constexpr size_t kSetBits = 6;
+    static constexpr size_t kSets = 1ULL << kSetBits;
+    static constexpr size_t kSlots = kSets * 2;
+
+    inline bool find(const char* data, uint64_t size_and_id, std::string_view& out_value) const {
+      const size_t base = setIndex(data, size_and_id) << 1;
+      if (keys_data_[base] == data && keys_size_id_[base] == size_and_id)
+        [[likely]] {
+          out_value = values_[base].sv;
+          return true;
+        }
+      if (keys_data_[base + 1] == data && keys_size_id_[base + 1] == size_and_id) {
+        out_value = values_[base + 1].sv;
+        return true;
+      }
+      return false;
+    }
+
+    inline void insert(const char* data, uint64_t size_and_id, std::string_view value) {
+      const size_t set = setIndex(data, size_and_id);
+      const size_t base = set << 1;
+      size_t slot;
+      if (keys_data_[base] == nullptr) {
+        slot = base;
+      } else if (keys_data_[base + 1] == nullptr) {
+        slot = base + 1;
+      } else {
+        uint8_t victim = victim_[set];
+        victim_[set] = static_cast<uint8_t>(victim ^ 1);
+        slot = base + victim;
+      }
+      keys_data_[slot] = data;
+      keys_size_id_[slot] = size_and_id;
+      values_[slot].sv = value;
+    }
+
+  private:
+    static inline size_t setIndex(const char* data, uint64_t size_and_id) {
+      uint64_t h =
+          (static_cast<uint64_t>(reinterpret_cast<uintptr_t>(data)) * 0x9e3779b97f4a7c15ULL) ^
+          (size_and_id * 0xbf58476d1ce4e5b9ULL);
+      return static_cast<size_t>(h >> (64 - kSetBits));
+    }
+
+    union StringViewSlot {
+      uint8_t uninit;
+      std::string_view sv;
+      StringViewSlot() {}
+    };
+
+    // Only keys_data_ (1KB) and victim_ (64B) are zero-initialized in ctor.
+    const char* keys_data_[kSlots]{};
+    uint64_t keys_size_id_[kSlots];
+    StringViewSlot values_[kSlots];
+    uint8_t victim_[kSets]{};
+  };
+
+  using TransformCache = InlineTransformCache;
   using HeaderList = absl::InlinedVector<std::pair<std::string_view, std::string_view>, 16>;
   using CookieList = absl::InlinedVector<std::pair<std::string_view, std::string_view>, 8>;
 
@@ -335,11 +377,15 @@ public:
   const Rule* getCurrentEvaluateRule() const { return current_rule_; }
   void setCurrentEvaluateRule(const Rule* rule) {
     current_rule_ = rule;
-    current_rule_has_removed_targets_ =
-        removed_rule_bloom_ != 0 && rule != nullptr &&
-        (removed_rule_bloom_ & ruleBloomBit(rule)) != 0;
+    if (removed_rule_targets_.empty() || rule == nullptr)
+      [[likely]] { current_rule_removed_targets_ = nullptr; }
+    else {
+      auto it = removed_rule_targets_.find(rule);
+      current_rule_removed_targets_ =
+          (it != removed_rule_targets_.end()) ? &it->second : nullptr;
+    }
   }
-  bool currentRuleHasRemovedTargets() const { return current_rule_has_removed_targets_; }
+  bool currentRuleHasRemovedTargets() const { return current_rule_removed_targets_ != nullptr; }
 
   /**
    * Create or update a variable in the transient transaction collection.
@@ -587,7 +633,7 @@ public:
       matched_optrees_.resize(idx + 1);
     }
     matched_optrees_[idx].emplace_back(optree);
-    has_matched_optrees_ = true;
+    rule_dirty_flags_ |= kDirtyMatchedOP;
   }
 
   /**
@@ -603,7 +649,7 @@ public:
       matched_vptrees_.resize(idx + 1);
     }
     matched_vptrees_[idx].emplace_back(vptree);
-    has_matched_vptrees_ = true;
+    rule_dirty_flags_ |= kDirtyMatchedVP;
   }
 
   /**
@@ -660,7 +706,7 @@ public:
    * @param end_rule_chain_index the end chain index of the rule. (exclusive)
    */
   void clearMatchedVariables(int start_rule_chain_index, int end_rule_chain_index) {
-    if (!has_matched_variables_) {
+    if ((rule_dirty_flags_ & kDirtyMatchedVars) == 0) {
       return;
     }
     for (int i = std::max(start_rule_chain_index, -1); i < end_rule_chain_index; ++i) {
@@ -677,7 +723,7 @@ public:
    * @param end_rule_chain_index the end chain index of the rule. (exclusive)
    */
   void clearMatchedOPTrees(int start_rule_chain_index, int end_rule_chain_index) {
-    if (!has_matched_optrees_) {
+    if ((rule_dirty_flags_ & kDirtyMatchedOP) == 0) {
       return;
     }
     for (int i = std::max(start_rule_chain_index, -1); i < end_rule_chain_index; ++i) {
@@ -694,7 +740,7 @@ public:
    * @param end_rule_chain_index the end chain index of the rule. (exclusive)
    */
   void clearMatchedVPTrees(int start_rule_chain_index, int end_rule_chain_index) {
-    if (!has_matched_vptrees_) {
+    if ((rule_dirty_flags_ & kDirtyMatchedVP) == 0) {
       return;
     }
     for (int i = std::max(start_rule_chain_index, -1); i < end_rule_chain_index; ++i) {
@@ -712,6 +758,7 @@ public:
    */
   void setReference(const std::string& name, const Common::PropertyTree* reference) {
     tx_references_[name] = reference;
+    rule_dirty_flags_ |= kDirtyRefs;
   }
 
   /**
@@ -757,7 +804,7 @@ public:
    * @param full_name the variable that specify by full name will be checked.
    * @return true if the rule's target is removed, false otherwise.
    */
-  bool hasRuleTargetRemoved() const { return removed_rule_bloom_ != 0; }
+  bool hasRuleTargetRemoved() const { return !removed_rule_targets_.empty(); }
   bool isRuleTargetRemoved(const Rule* rule, Variable::FullName full_name) const;
 
   /**
@@ -808,6 +855,17 @@ public:
    * @return the string view of the interned string.
    */
   std::string_view internString(std::string&& str) {
+    const size_t sz = str.size();
+    if (sz == 0) {
+      return EMPTY_STRING;
+    }
+    if (string_arena_used_ + sz <= sizeof(string_arena_))
+      [[likely]] {
+        char* dst = string_arena_ + string_arena_used_;
+        ::memcpy(dst, str.data(), sz);
+        string_arena_used_ += sz;
+        return std::string_view(dst, sz);
+      }
     string_pool_.emplace_front(std::move(str));
     return string_pool_.front();
   }
@@ -901,18 +959,22 @@ private:
 
   absl::InlinedVector<std::string_view, 8> captured_;
 
+  static constexpr uint8_t kDirtyCaptured = 1 << 0;
+  static constexpr uint8_t kDirtyMatchedVars = 1 << 1;
+  static constexpr uint8_t kDirtyMatchedOP = 1 << 2;
+  static constexpr uint8_t kDirtyMatchedVP = 1 << 3;
+  static constexpr uint8_t kDirtyRefs = 1 << 4;
+  uint8_t rule_dirty_flags_{0};
+
   // Stores all matched variables indexed by (rule_chain_index + 1).
   // - Index 0 for top-level rules (chain_index == -1), >=1 for chained rules.
   // Used by MATCHED_VAR, MATCHED_VARS, MATCHED_VAR_NAME, MATCHED_VARS_NAMES variables.
   absl::InlinedVector<std::vector<MatchedVariable>, 2> matched_variables_;
-  bool has_matched_variables_{false};
 
   // Stores all matched PTree nodes indexed by (rule_chain_index + 1).
   // Used by MATCHED_OPTREE and MATCHED_VPTREE variables.
   absl::InlinedVector<std::vector<const Common::PropertyTree*>, 2> matched_optrees_;
-  bool has_matched_optrees_{false};
   absl::InlinedVector<std::vector<const Common::PropertyTree*>, 2> matched_vptrees_;
-  bool has_matched_vptrees_{false};
 
   // Stores all references to property tree nodes.
   std::unordered_map<std::string, const Common::PropertyTree*> tx_references_;
@@ -921,20 +983,11 @@ private:
   // may be removed or updated some different rules by the ctl action. So, we need to mark the rules
   // that need to be removed or updated in local.
   // The allocation memory behavior is lazy, and only the rules that need to be removed or updated
-  // will be allocated memory that is same as the engin.rules() size.
-  static inline uint64_t ruleBloomBit(const Rule* rule) {
-    uintptr_t p = reinterpret_cast<uintptr_t>(rule);
-    return 1ULL << (((p >> 4) ^ (p >> 11)) & 63);
-  }
-
-  struct RemovedRuleTarget {
-    const Rule* rule_;
-    Variable::FullName full_name_;
-  };
+  // will be stored in removed_rule_targets_.
+  using RemovedTargetList = absl::InlinedVector<Variable::FullName, 2>;
   std::array<std::vector<bool>, PHASE_TOTAL> rule_remove_flags_;
-  absl::InlinedVector<RemovedRuleTarget, 8> removed_rule_targets_;
-  uint64_t removed_rule_bloom_{0};
-  bool current_rule_has_removed_targets_{false};
+  boost::unordered_flat_map<const Rule*, RemovedTargetList> removed_rule_targets_;
+  const RemovedTargetList* current_rule_removed_targets_{nullptr};
 
   TransformCache transform_cache_;
   std::bitset<PHASE_TOTAL> allow_phases_;
@@ -959,6 +1012,8 @@ private:
   AdditionalCondCallback additional_cond_{nullptr};
   void* additional_cond_user_data_{nullptr};
   std::forward_list<std::string> string_pool_;
+  size_t string_arena_used_{0};
+  char string_arena_[2048];
   std::shared_ptr<Common::PropertyStore> property_store_;
 };
 
