@@ -265,16 +265,17 @@ private:
   }
 
   static int64_t calcOrderIndependentHash(const std::vector<std::string_view>& tokens) {
-    int64_t hash = 0;
+    uint64_t hash = 0;
     std::vector<size_t> token_hashes;
+    token_hashes.reserve(tokens.size());
     for (auto token : tokens) {
       token_hashes.emplace_back(std::hash<std::string_view>{}(token));
     }
     std::sort(token_hashes.begin(), token_hashes.end());
     for (auto token_hash : token_hashes) {
-      hash = hash * 31 + token_hash;
+      hash = hash * 31ULL + static_cast<uint64_t>(token_hash);
     }
-    return hash;
+    return static_cast<int64_t>(hash);
   }
 
 private:
