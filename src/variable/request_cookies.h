@@ -50,14 +50,13 @@ protected:
 
   void evaluateSpecifyCounter(Transaction& t, Common::EvaluateResults& result) const override {
     int64_t count = 0;
-    const std::unordered_multimap<std::string_view, std::string_view>& cookies = t.getCookies();
     switch (subNameType()) {
-      [[likely]] case SubNameType::Literal : { count += cookies.count(sub_name_); }
+      [[likely]] case SubNameType::Literal : { count += t.getCookies().count(sub_name_); }
       break;
     case SubNameType::Regex:
     case SubNameType::RegexFile: {
       auto main_name = mainName();
-      for (auto& elem : cookies) {
+      for (const auto& elem : t.getCookiesList()) {
         if (!hasExceptVariable(t, main_name, elem.first))
           [[likely]] {
             if (match(elem.first)) {
@@ -67,6 +66,7 @@ protected:
       }
     } break;
     case SubNameType::Macro: {
+      const auto& cookies = t.getCookies();
       Common::EvaluateResults macro_result;
       evaluateMacro(t, macro_result);
       for (auto& r : macro_result) {
@@ -86,9 +86,18 @@ protected:
 
   void evaluateCollection(Transaction& t, Common::EvaluateResults& result) const override {
     const auto& cookies = t.getCookiesList();
-    auto main_name = mainName();
-
+    if (cookies.empty()) {
+      return;
+    }
     result.reserve(result.size() + cookies.size());
+    if (!hasAnyExcept(t))
+      [[likely]] {
+        for (const auto& elem : cookies) {
+          addResultItem(result, elem.first, elem.second);
+        }
+        return;
+      }
+    auto main_name = mainName();
     for (const auto& elem : cookies) {
       if (!hasExceptVariable(t, main_name, elem.first))
         [[likely]] { addResultItem(result, elem.first, elem.second); }
@@ -96,9 +105,9 @@ protected:
   }
 
   void evaluateSpecify(Transaction& t, Common::EvaluateResults& result) const override {
-    const std::unordered_multimap<std::string_view, std::string_view>& cookies = t.getCookies();
     switch (subNameType()) {
       [[likely]] case SubNameType::Literal : {
+        const auto& cookies = t.getCookies();
         auto range = cookies.equal_range(sub_name_);
         for (auto it = range.first; it != range.second; ++it) {
           addResultItem(result, it->first, it->second);
@@ -118,6 +127,7 @@ protected:
       }
     } break;
     case SubNameType::Macro: {
+      const auto& cookies = t.getCookies();
       Common::EvaluateResults macro_result;
       evaluateMacro(t, macro_result);
       for (auto& r : macro_result) {

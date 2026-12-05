@@ -571,48 +571,32 @@ void Transaction::removeRuleTarget(
     if (rule_set.empty())
       [[likely]] { continue; }
 
-    // For performance reasons, we use a flag array that is the same size as the rules array to
-    // mark the variables of the rules that need to be removed.
-    auto& rule_remove_targets = rule_remove_targets_[phase - 1];
-    if (rule_remove_targets.empty())
-      [[unlikely]] { rule_remove_targets.resize(engine_.rules(phase).size()); }
-
-    // Mark the variables of the rules as removed
+    // Mark the variables of the rules as removed in a compact inline list with a 64-bit bloom
+    // filter to avoid allocating per-rule hash sets across the whole phase.
     for (auto& rule : rule_set) {
+      assert(rule->index() != -1);
+      removed_rule_bloom_ |= ruleBloomBit(rule);
       for (auto& variable : variables) {
-        assert(rule->index() != -1);
-        rule_remove_targets[rule->index()].insert(variable->fullName());
-        has_rule_remove_targets_ = true;
+        removed_rule_targets_.emplace_back(RemovedRuleTarget{rule, variable->fullName()});
       }
     }
+  }
+
+  if (removed_rule_bloom_ != 0 && current_rule_ != nullptr) {
+    current_rule_has_removed_targets_ = (removed_rule_bloom_ & ruleBloomBit(current_rule_)) != 0;
   }
 }
 
 bool Transaction::isRuleTargetRemoved(const Rule* rule, Variable::FullName full_name) const {
-  if (!has_rule_remove_targets_)
+  if (removed_rule_bloom_ == 0 || (removed_rule_bloom_ & ruleBloomBit(rule)) == 0)
     [[likely]] { return false; }
 
-  auto& rule_remove_targets = rule_remove_targets_[rule->phase() - 1];
-  if (rule_remove_targets.empty())
-    [[unlikely]] { return false; }
-
-  assert(rule->index() != -1);
-  auto& remove_variables = rule_remove_targets[rule->index()];
-  if (!remove_variables.empty())
-    [[unlikely]] {
-      auto iter = remove_variables.find(full_name);
-      if (iter != remove_variables.end())
+  for (const auto& entry : removed_rule_targets_) {
+    if (entry.rule_ == rule && entry.full_name_.main_name_ == full_name.main_name_) {
+      if (entry.full_name_.sub_name_.empty() || entry.full_name_.sub_name_ == full_name.sub_name_)
         [[unlikely]] { return true; }
-      else {
-        // May be the ctl action remove the variable by the main name only, that means remove the
-        // whole collection
-        if (!full_name.sub_name_.empty()) {
-          iter = remove_variables.find({full_name.main_name_, ""});
-          if (iter != remove_variables.end())
-            [[unlikely]] { return true; }
-        }
-      }
     }
+  }
 
   return false;
 }
@@ -736,7 +720,7 @@ inline bool Transaction::process(RulePhaseType phase) {
   auto begin = rules.begin();
   auto& rule_remove_flag = rule_remove_flags_[phase - 1];
   for (auto iter = begin; iter != rules.end();) {
-    current_rule_ = &(*iter);
+    setCurrentEvaluateRule(&(*iter));
 
     // Skip the rules that have been removed
     assert(current_rule_->index() != -1);

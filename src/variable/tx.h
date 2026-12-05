@@ -113,6 +113,17 @@ protected:
 
   void evaluateCollection(Transaction& t, Common::EvaluateResults& result) const override {
     auto variables = t.getVariables(namespace_);
+    if (variables.empty()) {
+      return;
+    }
+    result.reserve(result.size() + variables.size());
+    if (!hasAnyExcept(t))
+      [[likely]] {
+        for (auto variable : variables) {
+          result.emplace_back(*variable.second, variable.first);
+        }
+        return;
+      }
     for (auto variable : variables) {
       if (!hasExceptVariable(t, main_name_, variable.first))
         [[likely]] { result.emplace_back(*variable.second, variable.first); }

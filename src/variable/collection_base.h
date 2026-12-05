@@ -88,6 +88,7 @@ public:
    * @param variable_sub_name the sub name of the variable.
    */
   void addExceptVariable(std::string_view variable_sub_name) {
+    has_static_excepts_ = true;
     if (variable_sub_name.front() == '/' && variable_sub_name.back() == '/') {
       regex_except_scanners_.emplace_back(createScanner(
           std::string_view(variable_sub_name.data() + 1, variable_sub_name.size() - 2), false));
@@ -99,6 +100,10 @@ public:
     }
   }
 
+  inline bool hasAnyExcept(const Transaction& t) const {
+    return has_static_excepts_ || t.currentRuleHasRemovedTargets();
+  }
+
   /**
    * Check whether the variable is in the exception list.
    * @param t the transaction.
@@ -108,6 +113,9 @@ public:
    */
   bool hasExceptVariable(Transaction& t, std::string_view variable_main_name,
                          std::string_view variable_sub_name) const {
+    if (!hasAnyExcept(t))
+      [[likely]] { return false; }
+
     if (!except_variables_.empty())
       [[unlikely]] {
         if (except_variables_.find(variable_sub_name) != except_variables_.end())
@@ -118,47 +126,19 @@ public:
           }
       }
 
-    bool match = false;
     if (!regex_except_scanners_.empty())
       [[unlikely]] {
-        for (auto& except_scanner : regex_except_scanners_) {
-          std::visit(
-              [&](auto&& scanner) {
-                using T = std::decay_t<decltype(scanner)>;
-                if constexpr (std::is_same_v<T, std::monostate>) {
-                  // No scanner, do nothing
-                } else if constexpr (std::is_same_v<T,
-                                                    std::unique_ptr<Common::Hyperscan::Scanner>>) {
-                  scanner->blockScan(
-                      variable_sub_name, Common::Hyperscan::Scanner::ScanMode::Normal,
-                      [](uint64_t id, unsigned long long from, unsigned long long to,
-                         unsigned int flags, void* user_data) {
-                        bool* match = reinterpret_cast<bool*>(user_data);
-                        *match = true;
-                        return 1;
-                      },
-                      &match);
-                  if (match) {
-                    WGE_LOG_TRACE("variable {}:{} is in the except list by pmf", variable_main_name,
-                                  variable_sub_name);
-                  }
-                } else {
-                  match = scanner->match(variable_sub_name);
-                  if (match) {
-                    WGE_LOG_TRACE("variable {}:{} is in the except list by regex",
-                                  variable_main_name, variable_sub_name);
-                  }
-                }
-              },
-              except_scanner);
-          if (match) {
+        for (const auto& except_scanner : regex_except_scanners_) {
+          if (matchScanner(except_scanner, variable_sub_name)) {
+            WGE_LOG_TRACE("variable {}:{} is in the except list by regex/pmf", variable_main_name,
+                          variable_sub_name);
             return true;
           }
         }
       }
 
     // Check if the variable is removed by the ctl action
-    if (t.hasRuleTargetRemoved())
+    if (t.currentRuleHasRemovedTargets())
       [[unlikely]] {
         const Rule* rule = t.getCurrentEvaluateRule();
         // Only top-level rules can remove variables by ctl action
@@ -178,29 +158,7 @@ public:
   SubNameType subNameType() const { return sub_name_type_; }
 
   bool match(std::string_view subject) const {
-    bool match = false;
-    std::visit(
-        [&](auto&& scanner) {
-          using T = std::decay_t<decltype(scanner)>;
-          if constexpr (std::is_same_v<T, std::monostate>) {
-            // No scanner, do nothing
-          } else if constexpr (std::is_same_v<T, std::unique_ptr<Common::Hyperscan::Scanner>>) {
-            scanner->blockScan(
-                subject, Common::Hyperscan::Scanner::ScanMode::Normal,
-                [](uint64_t id, unsigned long long from, unsigned long long to, unsigned int flags,
-                   void* user_data) {
-                  bool* match = reinterpret_cast<bool*>(user_data);
-                  *match = true;
-                  return 1;
-                },
-                &match);
-          } else {
-            match = scanner->match(subject);
-          }
-        },
-        regex_accept_scanner_);
-
-    return match;
+    return matchScanner(regex_accept_scanner_, subject);
   }
 
   void evaluateMacro(Transaction& t, Common::EvaluateResults& result) const {
@@ -216,6 +174,33 @@ private:
       std::unique_ptr<Common::LiteralMatch::Scanner>, std::unique_ptr<Common::Hyperscan::Scanner>>;
 
 private:
+  static inline bool matchScanner(const Scanner& scanner, std::string_view subject) {
+    switch (scanner.index()) {
+    case 0:
+      return false;
+    case 1:
+      return std::get<1>(scanner)->match(subject);
+    case 2:
+      return std::get<2>(scanner)->match(subject);
+    case 3:
+      return std::get<3>(scanner)->match(subject);
+    case 4: {
+      bool matched = false;
+      std::get<4>(scanner)->blockScan(
+          subject, Common::Hyperscan::Scanner::ScanMode::Normal,
+          [](uint64_t id, unsigned long long from, unsigned long long to, unsigned int flags,
+             void* user_data) {
+            *reinterpret_cast<bool*>(user_data) = true;
+            return 1;
+          },
+          &matched);
+      return matched;
+    }
+    default:
+      return false;
+    }
+  }
+
   Scanner createScanner(std::string_view pattern, bool hyperscan) const {
     Scanner scanner;
     if (hyperscan) {
@@ -259,6 +244,7 @@ private:
 
 private:
   SubNameType sub_name_type_{SubNameType::Literal};
+  bool has_static_excepts_{false};
   Scanner regex_accept_scanner_;
   std::vector<Scanner> regex_except_scanners_;
   std::string_view curr_rule_file_path_;

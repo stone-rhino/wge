@@ -90,9 +90,19 @@ protected:
   }
 
   void evaluateCollection(Transaction& t, Common::EvaluateResults& result) const override {
-    auto main_name = mainName();
     const auto& headers = t.getResponseHeadersList();
+    if (headers.empty()) {
+      return;
+    }
     result.reserve(result.size() + headers.size());
+    if (!hasAnyExcept(t))
+      [[likely]] {
+        for (const auto& [key, value] : headers) {
+          addResultItem(result, key, value);
+        }
+        return;
+      }
+    auto main_name = mainName();
     for (const auto& [key, value] : headers) {
       if (!hasExceptVariable(t, main_name, key))
         [[likely]] { addResultItem(result, key, value); }

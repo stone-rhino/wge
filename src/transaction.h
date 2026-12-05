@@ -332,7 +332,13 @@ public:
 public:
   const Engine& getEngine() const { return engine_; }
   const Rule* getCurrentEvaluateRule() const { return current_rule_; }
-  void setCurrentEvaluateRule(const Rule* rule) { current_rule_ = rule; }
+  void setCurrentEvaluateRule(const Rule* rule) {
+    current_rule_ = rule;
+    current_rule_has_removed_targets_ =
+        removed_rule_bloom_ != 0 && rule != nullptr &&
+        (removed_rule_bloom_ & ruleBloomBit(rule)) != 0;
+  }
+  bool currentRuleHasRemovedTargets() const { return current_rule_has_removed_targets_; }
 
   /**
    * Create or update a variable in the transient transaction collection.
@@ -750,7 +756,7 @@ public:
    * @param full_name the variable that specify by full name will be checked.
    * @return true if the rule's target is removed, false otherwise.
    */
-  bool hasRuleTargetRemoved() const { return has_rule_remove_targets_; }
+  bool hasRuleTargetRemoved() const { return removed_rule_bloom_ != 0; }
   bool isRuleTargetRemoved(const Rule* rule, Variable::FullName full_name) const;
 
   /**
@@ -897,10 +903,19 @@ private:
   // that need to be removed or updated in local.
   // The allocation memory behavior is lazy, and only the rules that need to be removed or updated
   // will be allocated memory that is same as the engin.rules() size.
+  static inline uint64_t ruleBloomBit(const Rule* rule) {
+    uintptr_t p = reinterpret_cast<uintptr_t>(rule);
+    return 1ULL << (((p >> 4) ^ (p >> 11)) & 63);
+  }
+
+  struct RemovedRuleTarget {
+    const Rule* rule_;
+    Variable::FullName full_name_;
+  };
   std::array<std::vector<bool>, PHASE_TOTAL> rule_remove_flags_;
-  std::array<std::vector<boost::unordered_flat_set<Variable::FullName>>, PHASE_TOTAL>
-      rule_remove_targets_;
-  bool has_rule_remove_targets_{false};
+  absl::InlinedVector<RemovedRuleTarget, 8> removed_rule_targets_;
+  uint64_t removed_rule_bloom_{0};
+  bool current_rule_has_removed_targets_{false};
 
   TransformCache transform_cache_;
   std::bitset<PHASE_TOTAL> allow_phases_;

@@ -114,14 +114,29 @@ protected:
   void evaluateCollection(Transaction& t, Common::EvaluateResults& result) const override {
     auto& line_query_params = t.getRequestLineInfo().query_params_.getLinked();
     auto& body_query_params = getBodyQueryParams(t);
-    auto main_name = mainName();
+    const size_t total = line_query_params.size() + body_query_params.size();
+    if (total == 0) {
+      return;
+    }
 
-    result.reserve(result.size() + line_query_params.size() + body_query_params.size());
-    for (auto& elem : line_query_params) {
+    result.reserve(result.size() + total);
+    if (!hasAnyExcept(t))
+      [[likely]] {
+        for (const auto& elem : line_query_params) {
+          addResultItem(result, elem.first, elem.second);
+        }
+        for (const auto& elem : body_query_params) {
+          addResultItem(result, elem.first, elem.second);
+        }
+        return;
+      }
+
+    auto main_name = mainName();
+    for (const auto& elem : line_query_params) {
       if (!hasExceptVariable(t, main_name, elem.first))
         [[likely]] { addResultItem(result, elem.first, elem.second); }
     }
-    for (auto& elem : body_query_params) {
+    for (const auto& elem : body_query_params) {
       if (!hasExceptVariable(t, main_name, elem.first))
         [[likely]] { addResultItem(result, elem.first, elem.second); }
     }

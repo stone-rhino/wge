@@ -43,6 +43,30 @@ public:
     // Split the literal value into tokens.
     std::vector<std::string_view> tokens = Common::SplitTokens(literal_value_);
 
+    // Fast path for small literal token lists avoids Hyperscan invocation overhead.
+    size_t non_empty_count = 0;
+    for (auto token : tokens) {
+      if (!token.empty()) {
+        ++non_empty_count;
+      }
+    }
+    if (non_empty_count <= kSmallTokenLimit) {
+      small_lower_tokens_.reserve(non_empty_count);
+      for (auto token : tokens) {
+        if (!token.empty()) {
+          std::string lower;
+          lower.reserve(token.size());
+          for (char c : token) {
+            lower.push_back(
+                static_cast<char>(Common::asciiToLower(static_cast<unsigned char>(c))));
+          }
+          small_lower_tokens_.emplace_back(std::move(lower));
+        }
+      }
+      use_small_tokens_ = true;
+      return;
+    }
+
     // Calculate the order independent hash value of all tokens.
     int64_t hash = calcOrderIndependentHash(tokens);
 
@@ -67,6 +91,24 @@ public:
 
 public:
   void evaluate(Transaction& t, const Common::Variant& operand, Results& results) const override {
+    if (!macro_ && use_small_tokens_)
+      [[likely]] {
+        if (!std::holds_alternative<std::string_view>(operand)) {
+          results.emplace_back(false);
+          return;
+        }
+        std::string_view left_operand = std::get<std::string_view>(operand);
+        for (const auto& lower_token : small_lower_tokens_) {
+          size_t pos = findIgnoreCaseLowerNeedle(left_operand, lower_token);
+          if (pos != std::string_view::npos) {
+            results.emplace_back(true, left_operand.substr(pos, lower_token.size()));
+            return;
+          }
+        }
+        results.emplace_back(false);
+        return;
+      }
+
     performComparison<std::string_view, std::string_view>(
         t, operand, literal_value_, results,
         [](Transaction& t, std::string_view left_operand, std::string_view right_operand,
@@ -76,8 +118,44 @@ public:
           Common::Hyperscan::Scanner* scanner = obj->scanner_.get();
           std::unique_ptr<Common::Hyperscan::Scanner> macro_scanner;
 
-          // If there is a macro, expand it and create a scanner.
+          // If there is a macro, check small-token fast path before building a Hyperscan DB.
           if (scanner == nullptr) {
+            std::string_view stack_tokens[kSmallTokenLimit];
+            size_t token_count = 0;
+            bool overflow = false;
+            size_t pos = 0;
+            while (pos < right_operand.size()) {
+              size_t next = right_operand.find(' ', pos);
+              std::string_view tok = (next == std::string_view::npos)
+                                         ? right_operand.substr(pos)
+                                         : right_operand.substr(pos, next - pos);
+              if (!tok.empty()) {
+                if (token_count < kSmallTokenLimit) {
+                  stack_tokens[token_count++] = tok;
+                } else {
+                  overflow = true;
+                  break;
+                }
+              }
+              if (next == std::string_view::npos) {
+                break;
+              }
+              pos = next + 1;
+            }
+
+            if (!overflow)
+              [[likely]] {
+                for (size_t i = 0; i < token_count; ++i) {
+                  size_t found = findIgnoreCase(left_operand, stack_tokens[i]);
+                  if (found != std::string_view::npos) {
+                    results.emplace_back(true, left_operand.substr(found, stack_tokens[i].size()));
+                    return;
+                  }
+                }
+                results.emplace_back(false);
+                return;
+              }
+
             // Split the literal value into tokens.
             std::vector<std::string_view> tokens = Common::SplitTokens(right_operand);
 
@@ -127,6 +205,65 @@ public:
   }
 
 private:
+  static constexpr size_t kSmallTokenLimit = 16;
+
+  static inline size_t findIgnoreCaseLowerNeedle(std::string_view haystack,
+                                                 std::string_view lower_needle) {
+    const size_t n = haystack.size();
+    const size_t m = lower_needle.size();
+    if (m == 0) {
+      return 0;
+    }
+    if (n < m) {
+      return std::string_view::npos;
+    }
+    const char* h = haystack.data();
+    const char* p = lower_needle.data();
+    const unsigned char first = static_cast<unsigned char>(p[0]);
+    const size_t limit = n - m;
+    for (size_t i = 0; i <= limit; ++i) {
+      if (Common::asciiToLower(static_cast<unsigned char>(h[i])) == first) {
+        size_t j = 1;
+        while (j < m && Common::asciiToLower(static_cast<unsigned char>(h[i + j])) ==
+                            static_cast<unsigned char>(p[j])) {
+          ++j;
+        }
+        if (j == m) {
+          return i;
+        }
+      }
+    }
+    return std::string_view::npos;
+  }
+
+  static inline size_t findIgnoreCase(std::string_view haystack, std::string_view needle) {
+    const size_t n = haystack.size();
+    const size_t m = needle.size();
+    if (m == 0) {
+      return 0;
+    }
+    if (n < m) {
+      return std::string_view::npos;
+    }
+    const char* h = haystack.data();
+    const char* p = needle.data();
+    const unsigned char first = Common::asciiToLower(static_cast<unsigned char>(p[0]));
+    const size_t limit = n - m;
+    for (size_t i = 0; i <= limit; ++i) {
+      if (Common::asciiToLower(static_cast<unsigned char>(h[i])) == first) {
+        size_t j = 1;
+        while (j < m && Common::asciiToLower(static_cast<unsigned char>(h[i + j])) ==
+                            Common::asciiToLower(static_cast<unsigned char>(p[j]))) {
+          ++j;
+        }
+        if (j == m) {
+          return i;
+        }
+      }
+    }
+    return std::string_view::npos;
+  }
+
   static int64_t calcOrderIndependentHash(const std::vector<std::string_view>& tokens) {
     int64_t hash = 0;
     std::vector<size_t> token_hashes;
@@ -142,6 +279,8 @@ private:
 
 private:
   std::unique_ptr<Common::Hyperscan::Scanner> scanner_;
+  std::vector<std::string> small_lower_tokens_;
+  bool use_small_tokens_{false};
 
   // Cache the hyperscan database
   // key: order independent hash value of all tokens

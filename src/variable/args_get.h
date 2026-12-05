@@ -59,7 +59,6 @@ protected:
     case SubNameType::Regex:
     case SubNameType::RegexFile: {
       auto& query_params = t.getRequestLineInfo().query_params_.getLinked();
-      int64_t count = 0;
       auto main_name = mainName();
       for (auto& elem : query_params) {
         if (!hasExceptVariable(t, main_name, elem.first))
@@ -91,8 +90,19 @@ protected:
 
   void evaluateCollection(Transaction& t, Common::EvaluateResults& result) const override {
     auto& query_params = t.getRequestLineInfo().query_params_.getLinked();
+    if (query_params.empty()) {
+      return;
+    }
+    result.reserve(result.size() + query_params.size());
+    if (!hasAnyExcept(t))
+      [[likely]] {
+        for (const auto& elem : query_params) {
+          addResultItem(result, elem.first, elem.second);
+        }
+        return;
+      }
     auto main_name = mainName();
-    for (auto& elem : query_params) {
+    for (const auto& elem : query_params) {
       if (!hasExceptVariable(t, main_name, elem.first))
         [[likely]] { addResultItem(result, elem.first, elem.second); }
     }
