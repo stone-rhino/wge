@@ -27,6 +27,8 @@
 
 #include <re2/re2.h>
 
+#include "../regex_prefilter.h"
+
 namespace Wge {
 namespace Common {
 namespace Re2 {
@@ -40,10 +42,15 @@ public:
   const std::string& error() const { return re2_->error(); }
   void match(std::string_view subject, std::vector<std::pair<size_t, size_t>>& result) const;
   bool match(std::string_view subject) const;
+  inline const RegexPrefilter& prefilter() const { return prefilter_; }
+  inline bool hasPrefilter() const { return prefilter_.hasPrefilter(); }
+  inline bool needsByteMask() const { return prefilter_.needsByteMask(); }
+  inline size_t minLen() const { return prefilter_.minLen(); }
 
 private:
   std::unique_ptr<RE2> re2_;
   int capture_group_count_{0};
+  RegexPrefilter prefilter_;
 };
 } // namespace Re2
 } // namespace Common

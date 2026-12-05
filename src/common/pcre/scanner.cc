@@ -42,10 +42,14 @@ ScratchPool Scanner::scratch_pool_;
 thread_local Scratch* Scanner::per_thread_scratch_ = scratch_pool_.getScratch();
 
 Scanner::Scanner(const std::string& pattern, bool case_less, bool captrue)
-    : pattern_(std::make_unique<Pattern>(pattern, case_less, captrue)) {}
+    : Scanner(std::string_view(pattern), case_less, captrue) {}
 
 Scanner::Scanner(const std::string_view pattern, bool case_less, bool captrue)
-    : pattern_(std::make_unique<Pattern>(pattern, case_less, captrue)) {}
+    : pattern_(std::make_unique<Pattern>(pattern, case_less, captrue)) {
+  if (pattern_ && pattern_->db()) {
+    prefilter_ = RegexPrefilter::compile(pattern, case_less);
+  }
+}
 
 Scanner::Scanner(const PatternList* pattern_list) : pattern_list_(pattern_list) {}
 

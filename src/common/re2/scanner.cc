@@ -34,6 +34,7 @@ Scanner::Scanner(std::string_view pattern, bool case_less, bool captrue) {
   re2_ = std::make_unique<RE2>(pattern, options);
   if (re2_->ok()) {
     capture_group_count_ = re2_->NumberOfCapturingGroups();
+    prefilter_ = RegexPrefilter::compile(pattern, case_less);
   }
 }
 
@@ -71,7 +72,9 @@ void Scanner::match(std::string_view subject,
 
 bool Scanner::match(std::string_view subject) const {
   assert(re2_->ok());
-  return RE2::PartialMatch(subject, *re2_);
+  if (subject.size() < prefilter_.minLen())
+    [[unlikely]] { return false; }
+  return re2_->Match(subject, 0, subject.size(), RE2::UNANCHORED, nullptr, 0);
 }
 } // namespace Re2
 } // namespace Common

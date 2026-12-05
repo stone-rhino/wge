@@ -33,6 +33,8 @@
 #include "pattern.h"
 #include "scratch_pool.h"
 
+#include "../regex_prefilter.h"
+
 namespace Wge {
 namespace Common {
 namespace Pcre {
@@ -58,9 +60,14 @@ public:
   void matchGlobal(const Pattern* pattern, std::string_view subject,
                    std::vector<std::pair<size_t, size_t>>& result) const;
   void setMatchLimit(size_t match_limit);
+  inline const RegexPrefilter& prefilter() const { return prefilter_; }
+  inline bool hasPrefilter() const { return prefilter_.hasPrefilter(); }
+  inline bool needsByteMask() const { return prefilter_.needsByteMask(); }
+  inline size_t minLen() const { return prefilter_.minLen(); }
 
 private:
   std::unique_ptr<Pattern> pattern_;
+  RegexPrefilter prefilter_;
   std::atomic<void*> match_context_{nullptr};
   std::mutex match_context_mutex_;
   const PatternList* pattern_list_{nullptr};

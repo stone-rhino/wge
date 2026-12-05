@@ -21,6 +21,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <forward_list>
 #include <functional>
 #include <memory>
@@ -42,6 +43,7 @@
 #include "common/ragel/multi_part.h"
 #include "common/ragel/query_param.h"
 #include "common/ragel/xml.h"
+#include "common/regex_prefilter.h"
 #include "common/variant.h"
 #include "config.h"
 #include "http_extractor.h"
@@ -312,6 +314,19 @@ public:
     return *response_headers_list_;
   }
   std::vector<std::pair<size_t, size_t>>& getRxMatchScratch() { return rx_match_scratch_; }
+  const Common::ByteMask256& getByteMask(std::string_view subject) const {
+    const size_t slot = ((reinterpret_cast<uintptr_t>(subject.data()) >> 3) ^
+                         (subject.size() * 0x9e3779b9ULL)) &
+                        (kByteMaskCacheSize - 1);
+    auto& entry = byte_mask_cache_[slot];
+    if (entry.data_ != subject.data() || entry.size_ != subject.size())
+      [[unlikely]] {
+        entry.data_ = subject.data();
+        entry.size_ = subject.size();
+        entry.mask_ = Common::ByteMask256::compute(subject);
+      }
+    return entry.mask_;
+  }
 
   // Current evaluation state
 public:
@@ -835,6 +850,14 @@ private:
   mutable std::optional<std::vector<std::pair<std::string_view, std::string_view>>>
       response_headers_list_;
   std::vector<std::pair<size_t, size_t>> rx_match_scratch_;
+
+  static constexpr size_t kByteMaskCacheSize = 32;
+  struct ByteMaskCacheEntry {
+    const char* data_{nullptr};
+    size_t size_{0};
+    Common::ByteMask256 mask_;
+  };
+  mutable std::array<ByteMaskCacheEntry, kByteMaskCacheSize> byte_mask_cache_;
 
   // Current evaluation state
 private:

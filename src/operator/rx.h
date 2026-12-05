@@ -112,11 +112,32 @@ private:
       [[likely]] {
         bool matched = false;
         switch (scanner.index()) {
-        case 0:
-          matched = std::get<0>(scanner)->match(left_operand);
-          break;
+        case 0: {
+          const auto& re2 = *std::get<0>(scanner);
+          if (re2.hasPrefilter()) {
+            if (left_operand.size() < re2.minLen()) {
+              break;
+            }
+            const Common::ByteMask256* mask =
+                re2.needsByteMask() ? &t.getByteMask(left_operand) : nullptr;
+            if (!re2.prefilter().mightMatch(left_operand, mask)) {
+              break;
+            }
+          }
+          matched = re2.match(left_operand);
+        } break;
         case 1: {
           auto& pcre = std::get<1>(scanner);
+          if (pcre->hasPrefilter()) {
+            if (left_operand.size() < pcre->minLen()) {
+              break;
+            }
+            const Common::ByteMask256* mask =
+                pcre->needsByteMask() ? &t.getByteMask(left_operand) : nullptr;
+            if (!pcre->prefilter().mightMatch(left_operand, mask)) {
+              break;
+            }
+          }
           if (t.getEngine().config().pcre_match_limit_) {
             pcre->setMatchLimit(t.getEngine().config().pcre_match_limit_);
           }
@@ -136,11 +157,32 @@ private:
     auto& result = t.getRxMatchScratch();
     result.clear();
     switch (scanner.index()) {
-    case 0:
-      std::get<0>(scanner)->match(left_operand, result);
-      break;
+    case 0: {
+      const auto& re2 = *std::get<0>(scanner);
+      if (re2.hasPrefilter()) {
+        if (left_operand.size() < re2.minLen()) {
+          break;
+        }
+        const Common::ByteMask256* mask =
+            re2.needsByteMask() ? &t.getByteMask(left_operand) : nullptr;
+        if (!re2.prefilter().mightMatch(left_operand, mask)) {
+          break;
+        }
+      }
+      re2.match(left_operand, result);
+    } break;
     case 1: {
       auto& pcre = std::get<1>(scanner);
+      if (pcre->hasPrefilter()) {
+        if (left_operand.size() < pcre->minLen()) {
+          break;
+        }
+        const Common::ByteMask256* mask =
+            pcre->needsByteMask() ? &t.getByteMask(left_operand) : nullptr;
+        if (!pcre->prefilter().mightMatch(left_operand, mask)) {
+          break;
+        }
+      }
       if (t.getEngine().config().pcre_match_limit_) {
         pcre->setMatchLimit(t.getEngine().config().pcre_match_limit_);
       }
