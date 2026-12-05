@@ -661,6 +661,8 @@ OP_RBL: [rR][bB][lL];
 OP_RSUB: [rR][sS][uU][bB];
 OP_RX: [rR][xX];
 OP_RX_GLOBAL: [rR][xX][gG][lL][oO][bB][aA][lL];
+OP_SEMANTIC_SCORE:
+	[sS][eE][mM][aA][nN][tT][iI][cC][sS][cC][oO][rR][eE];
 OP_STREQ: [sS][tT][rR][eE][qQ];
 OP_STRMATCH: [sS][tT][rR][mM][aA][tT][cC][hH];
 OP_UNCONDITIONAL_MATCH:
@@ -711,7 +713,7 @@ ModeSecRuleOperatorValue_STRING: (
 				"beginswith", "contains", "containsword", "detectsqli", "detectxss", "endswith",
 				"fuzzyhash", "eq", "ge", "geolookup", "gt", "inspectfile", "ipmatch", "ipmatchf", 
 				"ipmatchfromfile", "le", "lt", "nomatch", "pm", "pmf", "pmfromfile", "rbl", 
-				"rsub", "rx", "rxglobal", "streq", "strmatch", "unconditionalmatch",
+				"rsub", "rx", "rxglobal", "semanticscore", "streq", "strmatch", "unconditionalmatch",
 				"validatebyterange", "validatedtd", "validateschema", "validateurlencoding", 
 				"validateutf8encoding", "verifycc", "verifycpf", "verifyssn", "within", "xor"
 			};
@@ -879,6 +881,8 @@ ModeSecRuleActionAlias_ASSIGN:
 
 mode ModeSecRuleActionT;
 ModeSecRuleActionT_COLON: COLON -> type(COLON);
+AUTO_DECODE:
+	[aA][uU][tT][oO][dD][eE][cC][oO][dD][eE] -> popMode;
 BASE64_DECODE:
 	[bB][aA][sS][eE]'64' [dD][eE][cC][oO][dD][eE] -> popMode;
 SQL_HEX_DECODE:

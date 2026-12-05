@@ -1313,6 +1313,11 @@ std::any Visitor::visitOp_xor(Antlr4Gen::SecLangParser::Op_xorContext* ctx) {
   return appendOperator<Operator::Xor>(ctx);
 }
 
+std::any Visitor::visitOp_semantic_score(
+    Antlr4Gen::SecLangParser::Op_semantic_scoreContext* ctx) {
+  return appendOperator<Operator::SemanticScore>(ctx);
+}
+
 std::any
 Visitor::visitAction_meta_data_id(Antlr4Gen::SecLangParser::Action_meta_data_idContext* ctx) {
   // The SecRuleUpdateAction cannot be used to change the id of a rule
@@ -2139,6 +2144,13 @@ std::any Visitor::visitAction_non_disruptive_t_trim(
     Antlr4Gen::SecLangParser::Action_non_disruptive_t_trimContext* ctx) {
   auto& transforms = current_rule_->get()->transforms();
   transforms.emplace_back(std::make_unique<Transformation::Trim>());
+  return EMPTY_STRING;
+}
+
+std::any Visitor::visitAction_non_disruptive_t_auto_decode(
+    Antlr4Gen::SecLangParser::Action_non_disruptive_t_auto_decodeContext* ctx) {
+  auto& transforms = current_rule_->get()->transforms();
+  transforms.emplace_back(std::make_unique<Transformation::AutoDecode>());
   return EMPTY_STRING;
 }
 

@@ -44,6 +44,7 @@
 #include "rsub.h"
 #include "rx.h"
 #include "rx_global.h"
+#include "semantic_score.h"
 #include "streq.h"
 #include "strmatch.h"
 #include "unconditional_match.h"

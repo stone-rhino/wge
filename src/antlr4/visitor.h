@@ -553,6 +553,8 @@ public:
   // Extension operators
 public:
   std::any visitOp_xor(Antlr4Gen::SecLangParser::Op_xorContext* ctx) override;
+  std::any
+  visitOp_semantic_score(Antlr4Gen::SecLangParser::Op_semantic_scoreContext* ctx) override;
 
   // Action Group: Meta-data
 public:
@@ -731,6 +733,9 @@ public:
 
   std::any visitAction_non_disruptive_t_trim(
       Antlr4Gen::SecLangParser::Action_non_disruptive_t_trimContext* ctx) override;
+
+  std::any visitAction_non_disruptive_t_auto_decode(
+      Antlr4Gen::SecLangParser::Action_non_disruptive_t_auto_decodeContext* ctx) override;
 
   std::any visitAction_non_disruptive_ctl_audit_engine(
       Antlr4Gen::SecLangParser::Action_non_disruptive_ctl_audit_engineContext* ctx) override;
