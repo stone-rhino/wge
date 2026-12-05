@@ -98,23 +98,29 @@ struct ByteMask256 {
         (1ULL << ' ') | (1ULL << '-') | (1ULL << '.') | (1ULL << '/') | (1ULL << '=');
     constexpr uint64_t kLowerAlphaMask = 0x07FFFFFE00000000ULL; // 'a'-'z' (97..122 -> 33..58)
     constexpr uint64_t kUpperAlphaMask = 0x0000000007FFFFFEULL; // 'A'-'Z' (65..90 -> 1..26)
-    int score = popcount();
-    score += 4 * std::popcount(bits[1] & kLowerAlphaMask);
-    score += 2 * std::popcount(bits[1] & kUpperAlphaMask);
-    score += 2 * std::popcount(bits[0] & kDigitsMask);
+    // Non-ASCII bytes rarely appear in ASCII HTTP traffic, so count them as minimal weight.
+    int score = std::popcount(bits[0]) + std::popcount(bits[1]) + (isPureAscii() ? 0 : 1);
+    score += 6 * std::popcount(bits[1] & kLowerAlphaMask);
+    score += 3 * std::popcount(bits[1] & kUpperAlphaMask);
+    score += 3 * std::popcount(bits[0] & kDigitsMask);
     score += 2 * std::popcount(bits[0] & kCommonPunct0);
     return score;
   }
 
   static inline ByteMask256 compute(std::string_view s) {
-    ByteMask256 m;
+    uint64_t w0 = 0, w1 = 0, w2 = 0, w3 = 0;
     const uint8_t* p = reinterpret_cast<const uint8_t*>(s.data());
     const size_t n = s.size();
     for (size_t i = 0; i < n; ++i) {
-      uint8_t b = p[i];
-      m.bits[b >> 6] |= (1ULL << (b & 63));
+      const uint8_t b = p[i];
+      const uint64_t bit = 1ULL << (b & 63);
+      const uint8_t q = b >> 6;
+      w0 |= (q == 0) ? bit : 0ULL;
+      w1 |= (q == 1) ? bit : 0ULL;
+      w2 |= (q == 2) ? bit : 0ULL;
+      w3 |= (q == 3) ? bit : 0ULL;
     }
-    return m;
+    return ByteMask256{{w0, w1, w2, w3}};
   }
 };
 
@@ -240,7 +246,6 @@ private:
         masks[mask_count++] = m;
         return;
       }
-      // Replace the least selective existing mask if the new one is strictly better.
       int worst_idx = 0;
       int worst_score = masks[0].selectivityScore();
       for (uint8_t i = 1; i < kMaxMasks; ++i) {
@@ -347,6 +352,20 @@ private:
     }
   }
 
+  static inline void applyCaseFoldToMask(ByteMask256& m, bool negated) {
+    // Expand ASCII letters in m to both cases; if not negated and k/s present, add non-ASCII.
+    for (uint8_t lo = 'a'; lo <= 'z'; ++lo) {
+      uint8_t hi = static_cast<uint8_t>(lo - ('a' - 'A'));
+      if (m.test(lo) || m.test(hi)) {
+        m.set(lo);
+        m.set(hi);
+        if (!negated && (lo == 'k' || lo == 's')) {
+          m.setNonAscii();
+        }
+      }
+    }
+  }
+
   class Parser {
   public:
     Parser(std::string_view pattern, bool case_less) : pat_(pattern), ci_(case_less) {}
@@ -391,7 +410,6 @@ private:
       }
 
       if (a.is_exact && b.is_exact) {
-        // Merge exact literals if compatible case-sensitivity (or one side has no ASCII alpha).
         bool a_alpha = hasAsciiAlpha(a.exact_lit);
         bool b_alpha = hasAsciiAlpha(b.exact_lit);
         if (a.exact_lit.empty()) {
@@ -426,30 +444,59 @@ private:
       res.is_exact = false;
 
       if (a.mask_count > 0 && b.mask_count > 0) {
-        // Every combination (a.masks[i] | b.masks[j]) is a sound necessary clause for (A | B).
-        ByteMask256 best;
-        int best_score = 1000000;
+        ByteMask256 best1;
+        int best1_score = 1000000;
+        uint8_t best1_i = 0, best1_j = 0;
         for (uint8_t i = 0; i < a.mask_count; ++i) {
           for (uint8_t j = 0; j < b.mask_count; ++j) {
             ByteMask256 u = a.masks[i];
             u.orWith(b.masks[j]);
             int sc = u.selectivityScore();
-            if (sc < best_score) {
-              best_score = sc;
-              best = u;
+            if (sc < best1_score) {
+              best1_score = sc;
+              best1 = u;
+              best1_i = i;
+              best1_j = j;
             }
           }
         }
-        res.addMask(best);
+        res.addMask(best1);
+
+        // Also keep a second distinct unioned clause if both sides have >= 2 clauses.
+        if (a.mask_count >= 2 && b.mask_count >= 2) {
+          ByteMask256 best2;
+          int best2_score = 1000000;
+          for (uint8_t i = 0; i < a.mask_count; ++i) {
+            if (i == best1_i) {
+              continue;
+            }
+            for (uint8_t j = 0; j < b.mask_count; ++j) {
+              if (j == best1_j) {
+                continue;
+              }
+              ByteMask256 u = a.masks[i];
+              u.orWith(b.masks[j]);
+              if (u == best1) {
+                continue;
+              }
+              int sc = u.selectivityScore();
+              if (sc < best2_score) {
+                best2_score = sc;
+                best2 = u;
+              }
+            }
+          }
+          if (best2_score < 1000000) {
+            res.addMask(best2);
+          }
+        }
       }
 
-      // Preserve identical required literal if both branches require the exact same literal.
       if (!a.req_lit.empty() && !b.req_lit.empty()) {
         if (a.req_lit == b.req_lit && a.req_lit_ci == b.req_lit_ci) {
           res.req_lit = a.req_lit;
           res.req_lit_ci = a.req_lit_ci;
         } else if (a.is_exact && b.is_exact && a.exact_ci == b.exact_ci) {
-          // Common prefix of two exact branches
           size_t max_p = std::min(a.exact_lit.size(), b.exact_lit.size());
           size_t p = 0;
           if (!a.exact_ci) {
@@ -511,7 +558,6 @@ private:
         return false;
       }
 
-      // Check for quantifier (*, +, ?, {n}, {n,}, {n,m})
       if (pos_ >= pat_.size()) {
         return true;
       }
@@ -551,10 +597,16 @@ private:
             exact_rep = true;
           } else if (pat_[pos_] == ',') {
             ++pos_;
+            size_t max_rep = 0;
+            bool has_max = false;
             while (pos_ < pat_.size() && pat_[pos_] >= '0' && pat_[pos_] <= '9') {
+              has_max = true;
+              if (max_rep < 65535) {
+                max_rep = max_rep * 10 + static_cast<size_t>(pat_[pos_] - '0');
+              }
               ++pos_;
             }
-            if (pos_ < pat_.size() && pat_[pos_] == '}') {
+            if (pos_ < pat_.size() && pat_[pos_] == '}' && (!has_max || max_rep >= min_rep)) {
               ++pos_;
               is_quant = true;
             }
@@ -574,9 +626,8 @@ private:
             }
           }
         } else {
-          // Not a valid quantifier — rewind and let next iteration handle '{' safely by bailing.
+          // Literal '{' in RE2/PCRE2 — rewind so the next concat iteration parses '{' as literal.
           pos_ = save;
-          return false;
         }
       }
 
@@ -606,11 +657,10 @@ private:
         return true;
       }
       if (c == '*' || c == '+' || c == '?') {
-        // Unexpected quantifier without atom
         return false;
       }
 
-      // Plain literal byte
+      // Plain literal byte (including literal '{' / '}')
       ++pos_;
       uint8_t b = static_cast<uint8_t>(c);
       out = ExprInfo{};
@@ -626,6 +676,56 @@ private:
       return true;
     }
 
+    // Skip a balanced parenthesized subexpression starting after the opening '(?...' prefix.
+    // Respects backslash escapes and [...] character classes (including POSIX [:...:]).
+    bool skipBalancedGroup() {
+      int depth = 1;
+      bool in_class = false;
+      bool class_first = false;
+      while (pos_ < pat_.size() && depth > 0) {
+        char c = pat_[pos_++];
+        if (c == '\\') {
+          if (pos_ < pat_.size()) {
+            ++pos_;
+          }
+          class_first = false;
+          continue;
+        }
+        if (in_class) {
+          if (c == '[' && pos_ < pat_.size() &&
+              (pat_[pos_] == ':' || pat_[pos_] == '.' || pat_[pos_] == '=')) {
+            char delim = pat_[pos_++];
+            while (pos_ + 1 < pat_.size()) {
+              if (pat_[pos_] == delim && pat_[pos_ + 1] == ']') {
+                pos_ += 2;
+                break;
+              }
+              ++pos_;
+            }
+            class_first = false;
+            continue;
+          }
+          if (c == ']' && !class_first) {
+            in_class = false;
+          }
+          class_first = false;
+          continue;
+        }
+        if (c == '[') {
+          in_class = true;
+          class_first = true;
+          if (pos_ < pat_.size() && pat_[pos_] == '^') {
+            ++pos_;
+          }
+        } else if (c == '(') {
+          ++depth;
+        } else if (c == ')') {
+          --depth;
+        }
+      }
+      return depth == 0 && !in_class;
+    }
+
     bool parseGroup(ExprInfo& out, int depth) {
       if (depth > kMaxDepth) {
         return false;
@@ -639,7 +739,46 @@ private:
           return false;
         }
         char next = pat_[pos_];
-        if (next == ':') {
+        if (next == ':' || next == '>') {
+          // Non-capturing (?:...) or atomic (?>...) group
+          ++pos_;
+          if (!parseAlt(out, depth)) {
+            return false;
+          }
+          if (pos_ >= pat_.size() || pat_[pos_] != ')') {
+            return false;
+          }
+          ++pos_;
+          ci_ = saved_ci;
+          return true;
+        }
+        if (next == '=' || next == '!') {
+          // Positive/negative lookahead (?=...) / (?!...) — zero-width assertion
+          ++pos_;
+          if (!skipBalancedGroup()) {
+            return false;
+          }
+          out = ExprInfo::zeroWidthAssertion();
+          return true;
+        }
+        if (next == '<') {
+          if (pos_ + 1 < pat_.size() && (pat_[pos_ + 1] == '=' || pat_[pos_ + 1] == '!')) {
+            // Positive/negative lookbehind (?<=...) / (?<!...) — zero-width assertion
+            pos_ += 2;
+            if (!skipBalancedGroup()) {
+              return false;
+            }
+            out = ExprInfo::zeroWidthAssertion();
+            return true;
+          }
+          // Named group (?<name>...)
+          ++pos_;
+          while (pos_ < pat_.size() && pat_[pos_] != '>') {
+            ++pos_;
+          }
+          if (pos_ >= pat_.size()) {
+            return false;
+          }
           ++pos_;
           if (!parseAlt(out, depth)) {
             return false;
@@ -652,7 +791,6 @@ private:
           return true;
         }
         if (next == '#') {
-          // Comment (?#...)
           ++pos_;
           while (pos_ < pat_.size() && pat_[pos_] != ')') {
             if (pat_[pos_] == '\\' && pos_ + 1 < pat_.size()) {
@@ -669,7 +807,6 @@ private:
           return true;
         }
         if (next == 'P' && pos_ + 1 < pat_.size() && pat_[pos_ + 1] == '<') {
-          // Named group (?P<name>...)
           pos_ += 2;
           while (pos_ < pat_.size() && pat_[pos_] != '>') {
             ++pos_;
@@ -689,7 +826,6 @@ private:
           return true;
         }
         if (next == 'i' || next == 'm' || next == 's' || next == 'U' || next == '-') {
-          // Flag modifier (?flags) or (?flags:...)
           bool new_ci = ci_;
           bool neg = false;
           while (pos_ < pat_.size()) {
@@ -706,7 +842,6 @@ private:
             } else if (f == 'm' || f == 's' || f == 'U') {
               ++pos_;
             } else if (f == ')') {
-              // Applies to remainder of enclosing group!
               ++pos_;
               ci_ = new_ci;
               out = ExprInfo::emptyMatch();
@@ -724,17 +859,14 @@ private:
               ci_ = saved_ci;
               return true;
             } else {
-              // Unknown/unsupported flag (e.g. 'x') -> bail out safely.
               return false;
             }
           }
           return false;
         }
-        // Lookarounds (?=...), (?!...), (?<=...), (?<!...), atomic, conditional, etc. -> bail out.
         return false;
       }
 
-      // Normal capturing group (...)
       if (!parseAlt(out, depth)) {
         return false;
       }
@@ -743,6 +875,53 @@ private:
       }
       ++pos_;
       ci_ = saved_ci;
+      return true;
+    }
+
+    bool parseHexEscape(bool& is_single_ascii, uint8_t& single_byte, ByteMask256& cls_mask) {
+      is_single_ascii = false;
+      if (pos_ < pat_.size() && pat_[pos_] == '{') {
+        ++pos_;
+        uint32_t val = 0;
+        size_t digits = 0;
+        while (pos_ < pat_.size() && pat_[pos_] != '}') {
+          int hv = hexVal(pat_[pos_++]);
+          if (hv < 0) {
+            return false;
+          }
+          if (val <= 0xFFFF) {
+            val = (val << 4) | static_cast<uint32_t>(hv);
+          }
+          ++digits;
+        }
+        if (digits == 0 || pos_ >= pat_.size() || pat_[pos_] != '}') {
+          return false;
+        }
+        ++pos_;
+        if (val < 0x80) {
+          is_single_ascii = true;
+          single_byte = static_cast<uint8_t>(val);
+        } else {
+          cls_mask.setNonAscii();
+        }
+        return true;
+      }
+      if (pos_ + 2 > pat_.size()) {
+        return false;
+      }
+      int h1 = hexVal(pat_[pos_]);
+      int h2 = hexVal(pat_[pos_ + 1]);
+      if (h1 < 0 || h2 < 0) {
+        return false;
+      }
+      pos_ += 2;
+      uint8_t b = static_cast<uint8_t>((h1 << 4) | h2);
+      if (b < 0x80) {
+        is_single_ascii = true;
+        single_byte = b;
+      } else {
+        cls_mask.setNonAscii();
+      }
       return true;
     }
 
@@ -810,6 +989,37 @@ private:
         m.clear('\f');
         out.addMask(m);
         return true;
+      case 'v':
+        // RE2: \x0b; PCRE2: \x0a,\x0b,\x0c,\x0d,\x85
+        out.min_len = 1;
+        m.set('\n');
+        m.set('\v');
+        m.set('\f');
+        m.set('\r');
+        m.setNonAscii();
+        out.addMask(m);
+        return true;
+      case 'V':
+        out.min_len = 1;
+        m.setAll();
+        m.clear('\v');
+        out.addMask(m);
+        return true;
+      case 'h':
+        // PCRE2: space, tab, \xa0
+        out.min_len = 1;
+        m.set(' ');
+        m.set('\t');
+        m.setNonAscii();
+        out.addMask(m);
+        return true;
+      case 'H':
+        out.min_len = 1;
+        m.setAll();
+        m.clear(' ');
+        m.clear('\t');
+        out.addMask(m);
+        return true;
       case 't':
         return makeLiteralAtom(out, '\t');
       case 'n':
@@ -821,27 +1031,25 @@ private:
       case 'a':
         return makeLiteralAtom(out, '\a');
       case 'x': {
-        if (pos_ + 2 > pat_.size()) {
+        bool is_single = false;
+        uint8_t sb = 0;
+        if (!parseHexEscape(is_single, sb, m)) {
           return false;
         }
-        int h1 = hexVal(pat_[pos_]);
-        int h2 = hexVal(pat_[pos_ + 1]);
-        if (h1 < 0 || h2 < 0) {
-          return false;
+        if (is_single) {
+          return makeLiteralAtom(out, sb);
         }
-        pos_ += 2;
-        uint8_t b = static_cast<uint8_t>((h1 << 4) | h2);
-        return makeLiteralAtom(out, b);
+        out.min_len = 1;
+        out.addMask(m);
+        return true;
       }
       case '0': {
         if (pos_ < pat_.size() && pat_[pos_] >= '0' && pat_[pos_] <= '7') {
-          return false; // octal sequence -> conservative bail out
+          return false;
         }
         return makeLiteralAtom(out, 0);
       }
       default: {
-        // Only treat ASCII punctuation / non-alphanumeric escapes as literals.
-        // Letters/digits like \1..\9, \p, \P, \v, \h, \R, \Q, \u, \c bail out safely.
         unsigned char uc = static_cast<unsigned char>(c);
         if ((uc >= 'a' && uc <= 'z') || (uc >= 'A' && uc <= 'Z') || (uc >= '0' && uc <= '9') ||
             uc >= 0x80) {
@@ -862,6 +1070,93 @@ private:
         out.is_exact = true;
         out.exact_lit.assign(1, static_cast<char>(b));
         out.exact_ci = ci_ && hasAsciiAlpha(out.exact_lit);
+      }
+      return true;
+    }
+
+    bool parsePosixClass(bool outer_negated, ByteMask256& out_mask) {
+      // Called when pat_[pos_] == '[' and pat_[pos_ + 1] == ':'
+      pos_ += 2;
+      bool inner_neg = false;
+      if (pos_ < pat_.size() && pat_[pos_] == '^') {
+        inner_neg = true;
+        ++pos_;
+      }
+      size_t start = pos_;
+      while (pos_ + 1 < pat_.size() && !(pat_[pos_] == ':' && pat_[pos_ + 1] == ']')) {
+        ++pos_;
+      }
+      if (pos_ + 1 >= pat_.size() || pat_[pos_] != ':' || pat_[pos_ + 1] != ']') {
+        return false;
+      }
+      std::string_view name = pat_.substr(start, pos_ - start);
+      pos_ += 2;
+
+      ByteMask256 cls;
+      if (name == "space") {
+        cls.set(' ');
+        cls.set('\t');
+        cls.set('\n');
+        cls.set('\r');
+        cls.set('\f');
+        cls.set('\v');
+      } else if (name == "blank") {
+        cls.set(' ');
+        cls.set('\t');
+      } else if (name == "digit") {
+        cls.setRange('0', '9');
+      } else if (name == "xdigit") {
+        cls.setRange('0', '9');
+        cls.setRange('a', 'f');
+        cls.setRange('A', 'F');
+      } else if (name == "lower") {
+        cls.setRange('a', 'z');
+      } else if (name == "upper") {
+        cls.setRange('A', 'Z');
+      } else if (name == "alpha") {
+        cls.setRange('a', 'z');
+        cls.setRange('A', 'Z');
+      } else if (name == "alnum") {
+        cls.setRange('0', '9');
+        cls.setRange('a', 'z');
+        cls.setRange('A', 'Z');
+      } else if (name == "word") {
+        cls.setRange('0', '9');
+        cls.setRange('a', 'z');
+        cls.setRange('A', 'Z');
+        cls.set('_');
+      } else if (name == "cntrl") {
+        cls.setRange(0x00, 0x1f);
+        cls.set(0x7f);
+      } else if (name == "ascii") {
+        cls.setRange(0x00, 0x7f);
+      } else if (name == "graph") {
+        cls.setRange(0x21, 0x7e);
+      } else if (name == "print") {
+        cls.setRange(0x20, 0x7e);
+      } else if (name == "punct") {
+        cls.setRange(0x21, 0x2f);
+        cls.setRange(0x3a, 0x40);
+        cls.setRange(0x5b, 0x60);
+        cls.setRange(0x7b, 0x7e);
+      } else {
+        return false;
+      }
+
+      if (ci_) {
+        applyCaseFoldToMask(cls, outer_negated ^ inner_neg);
+      }
+      if (inner_neg) {
+        ByteMask256 inv;
+        inv.setAll();
+        inv.bits[0] &= ~cls.bits[0];
+        inv.bits[1] &= ~cls.bits[1];
+        if (!outer_negated) {
+          inv.setNonAscii();
+        }
+        out_mask.orWith(inv);
+      } else {
+        out_mask.orWith(cls);
       }
       return true;
     }
@@ -915,6 +1210,36 @@ private:
           cls_mask.clear('\v');
         }
         return true;
+      case 'v':
+        cls_mask.set('\v');
+        if (!negated) {
+          cls_mask.set('\n');
+          cls_mask.set('\f');
+          cls_mask.set('\r');
+          cls_mask.setNonAscii();
+        }
+        return true;
+      case 'V':
+        cls_mask.setAll();
+        cls_mask.clear('\v');
+        if (negated) {
+          cls_mask.clear('\n');
+          cls_mask.clear('\f');
+          cls_mask.clear('\r');
+        }
+        return true;
+      case 'h':
+        cls_mask.set(' ');
+        cls_mask.set('\t');
+        if (!negated) {
+          cls_mask.setNonAscii();
+        }
+        return true;
+      case 'H':
+        cls_mask.setAll();
+        cls_mask.clear(' ');
+        cls_mask.clear('\t');
+        return true;
       case 't':
         is_single_ascii = true;
         single_byte = '\t';
@@ -939,31 +1264,27 @@ private:
         is_single_ascii = true;
         single_byte = '\b';
         return true;
-      case 'x': {
-        if (pos_ + 2 > pat_.size()) {
-          return false;
+      case 'x':
+        return parseHexEscape(is_single_ascii, single_byte, cls_mask);
+      case '0':
+      case '1':
+      case '2':
+      case '3':
+      case '4':
+      case '5':
+      case '6':
+      case '7': {
+        // Inside [...], octal escapes \0..\377 cannot be backreferences.
+        unsigned int val = static_cast<unsigned int>(c - '0');
+        for (int k = 0; k < 2 && pos_ < pat_.size() && pat_[pos_] >= '0' && pat_[pos_] <= '7'; ++k) {
+          val = (val << 3) | static_cast<unsigned int>(pat_[pos_++] - '0');
         }
-        int h1 = hexVal(pat_[pos_]);
-        int h2 = hexVal(pat_[pos_ + 1]);
-        if (h1 < 0 || h2 < 0) {
-          return false;
-        }
-        pos_ += 2;
-        uint8_t b = static_cast<uint8_t>((h1 << 4) | h2);
-        if (b < 0x80) {
+        if (val < 0x80) {
           is_single_ascii = true;
-          single_byte = b;
+          single_byte = static_cast<uint8_t>(val);
         } else {
           cls_mask.setNonAscii();
         }
-        return true;
-      }
-      case '0': {
-        if (pos_ < pat_.size() && pat_[pos_] >= '0' && pat_[pos_] <= '7') {
-          return false;
-        }
-        is_single_ascii = true;
-        single_byte = 0;
         return true;
       }
       default: {
@@ -1005,8 +1326,6 @@ private:
           if (!negated) {
             final_mask = excluded_or_included;
           } else {
-            // For [^...], conservatively keep all non-ASCII bits set and clear only known excluded
-            // ASCII bytes.
             final_mask.setAll();
             final_mask.bits[0] &= ~excluded_or_included.bits[0];
             final_mask.bits[1] &= ~excluded_or_included.bits[1];
@@ -1017,10 +1336,18 @@ private:
         }
         first = false;
 
-        // Bail out safely on POSIX classes [:...:] or nested classes
-        if (c == '[' && pos_ + 1 < pat_.size() &&
-            (pat_[pos_ + 1] == ':' || pat_[pos_ + 1] == '.' || pat_[pos_ + 1] == '=')) {
-          return false;
+        // Handle POSIX classes [:name:] / [:^name:]; bail on [. .] / [= =]
+        if (c == '[' && pos_ + 1 < pat_.size()) {
+          if (pat_[pos_ + 1] == ':') {
+            if (!parsePosixClass(negated, excluded_or_included)) {
+              return false;
+            }
+            has_prev_single = false;
+            continue;
+          }
+          if (pat_[pos_ + 1] == '.' || pat_[pos_ + 1] == '=') {
+            return false;
+          }
         }
 
         // Check for range a-b
@@ -1044,14 +1371,12 @@ private:
             }
           }
           if (!end_single) {
-            // Range ending at non-ASCII byte (e.g., \x00-\xff)
             if (!negated) {
               for (int ch = prev_single; ch < 0x80; ++ch) {
                 setCharWithCase(excluded_or_included, static_cast<uint8_t>(ch), ci_);
               }
               excluded_or_included.setNonAscii();
             } else {
-              // Negated range into non-ASCII: conservatively bail out.
               return false;
             }
           } else {
@@ -1062,7 +1387,6 @@ private:
               if (!negated) {
                 setCharWithCase(excluded_or_included, static_cast<uint8_t>(ch), ci_);
               } else {
-                // In negated class under (?i), both cases of an ASCII letter are excluded.
                 uint8_t b = static_cast<uint8_t>(ch);
                 excluded_or_included.set(b);
                 if (ci_ && ((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z'))) {

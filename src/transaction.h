@@ -312,17 +312,21 @@ public:
   }
   std::vector<std::pair<size_t, size_t>>& getRxMatchScratch() { return rx_match_scratch_; }
   const Common::ByteMask256& getByteMask(std::string_view subject) const {
-    const size_t slot = ((reinterpret_cast<uintptr_t>(subject.data()) >> 3) ^
-                         (subject.size() * 0x9e3779b9ULL)) &
-                        (kByteMaskCacheSize - 1);
-    auto& entry = byte_mask_cache_[slot];
-    if (entry.data_ != subject.data() || entry.size_ != subject.size())
+    if (subject.empty())
       [[unlikely]] {
-        entry.data_ = subject.data();
-        entry.size_ = subject.size();
-        entry.mask_ = Common::ByteMask256::compute(subject);
+        static constexpr Common::ByteMask256 kEmptyMask{};
+        return kEmptyMask;
       }
-    return entry.mask_;
+    const size_t slot = ((reinterpret_cast<uintptr_t>(subject.data()) * 0x9e3779b97f4a7c15ULL) ^
+                         (subject.size() * 0xbf58476d1ce4e5b9ULL)) >>
+                        (64 - kByteMaskCacheBits);
+    if (byte_mask_keys_[slot] != subject.data() || byte_mask_sizes_[slot] != subject.size())
+      [[unlikely]] {
+        byte_mask_keys_[slot] = subject.data();
+        byte_mask_sizes_[slot] = subject.size();
+        byte_mask_vals_[slot].val = Common::ByteMask256::compute(subject);
+      }
+    return byte_mask_vals_[slot].val;
   }
 
   // Current evaluation state
@@ -852,13 +856,17 @@ private:
   mutable std::optional<HeaderList> response_headers_list_;
   std::vector<std::pair<size_t, size_t>> rx_match_scratch_;
 
-  static constexpr size_t kByteMaskCacheSize = 32;
-  struct ByteMaskCacheEntry {
-    const char* data_{nullptr};
-    size_t size_{0};
-    Common::ByteMask256 mask_;
+  static constexpr size_t kByteMaskCacheBits = 6;
+  static constexpr size_t kByteMaskCacheSize = 1ULL << kByteMaskCacheBits;
+  union ByteMaskSlot {
+    uint8_t uninit;
+    Common::ByteMask256 val;
+    ByteMaskSlot() {}
   };
-  mutable std::array<ByteMaskCacheEntry, kByteMaskCacheSize> byte_mask_cache_;
+  // Split tag/value arrays: only the 64 key pointers (512B) are zero-initialized in ctor.
+  mutable const char* byte_mask_keys_[kByteMaskCacheSize]{};
+  mutable size_t byte_mask_sizes_[kByteMaskCacheSize];
+  mutable ByteMaskSlot byte_mask_vals_[kByteMaskCacheSize];
 
   // Current evaluation state
 private:
