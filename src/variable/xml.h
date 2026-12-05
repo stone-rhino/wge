@@ -38,28 +38,39 @@ namespace Variable {
 class Xml final : public CollectionBase {
   DECLARE_VIRABLE_NAME(XML);
 
+private:
+  enum class Type { AttrValue, TagValue, AttrValuePmf, TagValuePmf };
+
+  static std::string parseCollectionSubName(std::string_view sub_name) {
+    if (sub_name.ends_with("@")) {
+      if (sub_name.starts_with("//@*@")) {
+        return std::string(sub_name.substr(4));
+      } else if (sub_name.starts_with("/*@")) {
+        return std::string(sub_name.substr(2));
+      }
+    }
+    return {};
+  }
+
+  static Type parseType(std::string_view sub_name) {
+    if (sub_name == "//@*") {
+      return Type::AttrValue;
+    } else if (sub_name == "/*") {
+      return Type::TagValue;
+    } else if (sub_name.ends_with("@")) {
+      if (sub_name.starts_with("//@*@")) {
+        return Type::AttrValuePmf;
+      } else if (sub_name.starts_with("/*@")) {
+        return Type::TagValuePmf;
+      }
+    }
+    return Type::AttrValue;
+  }
+
 public:
   Xml(std::string&& sub_name, bool is_not, bool is_counter, std::string_view curr_rule_file_path)
-      : CollectionBase(
-            [&]() -> std::string {
-              std::string collection_sub_name;
-              if (sub_name == "//@*") {
-                type_ = Type::AttrValue;
-              } else if (sub_name == "/*") {
-                type_ = Type::TagValue;
-              } else if (sub_name.ends_with("@")) {
-                if (sub_name.starts_with("//@*@")) {
-                  type_ = Type::AttrValuePmf;
-                  collection_sub_name = sub_name.substr(4);
-                } else if (sub_name.starts_with("/*@")) {
-                  type_ = Type::TagValuePmf;
-                  collection_sub_name = sub_name.substr(2);
-                }
-              }
-
-              return collection_sub_name;
-            }(),
-            is_not, is_counter, curr_rule_file_path) {}
+      : CollectionBase(parseCollectionSubName(sub_name), is_not, is_counter, curr_rule_file_path),
+        type_(parseType(sub_name)) {}
 
   Xml(std::unique_ptr<Macro::VariableMacro>&& sub_name_macro, bool is_not, bool is_counter,
       std::string_view curr_rule_file_path)
@@ -177,8 +188,7 @@ private:
   }
 
 private:
-  enum class Type { AttrValue, TagValue, AttrValuePmf, TagValuePmf };
-  Type type_;
+  Type type_{Type::AttrValue};
 };
 } // namespace Variable
 } // namespace Wge
