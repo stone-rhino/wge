@@ -70,6 +70,11 @@
       '?' => { XML_LOG("open_tag fgoto instruction"); fgoto instruction; };
       '!' => { XML_LOG("open_tag fgoto comment_or_doctype"); fgoto comment_or_doctype; };
       '/' NAME* '>' => {
+        if (tags_name_index.empty()) {
+          XML_LOG("error: unmatched closing tag");
+          error = true;
+          fbreak;
+        }
         tags_name_index.pop();
         if(tags_name_index.empty()){
           XML_LOG("open_tag fgoto main");
@@ -90,7 +95,15 @@
     *|;
 
     instruction := |*
-      '?>' => { XML_LOG("instruction fgoto main"); fgoto main; };
+      '?>' => {
+        if (tags_name_index.empty()) {
+          XML_LOG("instruction fgoto main");
+          fgoto main;
+        } else {
+          XML_LOG("instruction fgoto tag_value");
+          fgoto tag_value;
+        }
+      };
       any => skip;
     *|;
 
@@ -113,55 +126,91 @@
     *|;
 
     comment := |*
-      '-->' => { XML_LOG("comment fgoto main"); fgoto main; };
+      '-->' => {
+        if (tags_name_index.empty()) {
+          XML_LOG("comment fgoto main");
+          fgoto main;
+        } else {
+          XML_LOG("comment fgoto tag_value");
+          fgoto tag_value;
+        }
+      };
       any => skip;
     *|;
 
     cdata := |*
-      ']]>' => { XML_LOG("cdata fgoto tag_value"); fgoto tag_value; };
-      [^\]]+ => {
-        size_t index = tags_name_index.top();
-        if(!tags.empty() && tags.size() > index) {
-          auto& [tag_name, tag_value] = tags[index];
-          if(tag_value.empty()) {
-            tag_value = std::string_view(ts, te - ts);
-            XML_LOG(std::format("set tag cdata value[{}] {}: {}", index, tag_name, std::string_view(ts, te - ts)));
-          } else {
-            // If there is multiple text nodes, concatenate them
-            std::string concatenated_value;
-            concatenated_value = tag_value;
-            concatenated_value += std::string_view(ts, te - ts);
-            html_decode_buffer.emplace_front(std::move(concatenated_value));
-            tag_value = html_decode_buffer.front();
-            XML_LOG(std::format("concat tag cdata value[{}] {}: {}", index, tag_name, std::string_view(ts, te - ts)));
-            XML_LOG(std::format("final {}: {}", tag_name, tag_value));
-          }
+      ']]>' => {
+        if (tags_name_index.empty()) {
+          XML_LOG("cdata fgoto main");
+          fgoto main;
+        } else {
+          XML_LOG("cdata fgoto tag_value");
+          fgoto tag_value;
         }
-
-        tag_values_str.append(ts, te - ts);
+      };
+      [^\]]+ | ']' => {
+        if (!tags_name_index.empty()) {
+          size_t index = tags_name_index.top();
+          if(!tags.empty() && tags.size() > index) {
+            auto& [tag_name, tag_value] = tags[index];
+            if(tag_value.empty()) {
+              tag_value = std::string_view(ts, te - ts);
+              XML_LOG(std::format("set tag cdata value[{}] {}: {}", index, tag_name, std::string_view(ts, te - ts)));
+            } else {
+              // If there is multiple text nodes, concatenate them
+              std::string concatenated_value;
+              concatenated_value = tag_value;
+              concatenated_value += std::string_view(ts, te - ts);
+              html_decode_buffer.emplace_front(std::move(concatenated_value));
+              tag_value = html_decode_buffer.front();
+              XML_LOG(std::format("concat tag cdata value[{}] {}: {}", index, tag_name, std::string_view(ts, te - ts)));
+              XML_LOG(std::format("final {}: {}", tag_name, tag_value));
+            }
+          }
+          tag_values_str.append(ts, te - ts);
+        }
       };
     *|;
 
     attr := |*
       WS => skip;
-      NAME '=' ['"] => {
+      NAME '=' '"' => {
         last_attr_name = std::string_view(ts, te - ts - 2);
-        XML_LOG("attr fgoto attr_value");
-        fgoto attr_value;
+        XML_LOG("attr fgoto attr_value_dq");
+        fgoto attr_value_dq;
+      };
+      NAME '=' '\'' => {
+        last_attr_name = std::string_view(ts, te - ts - 2);
+        XML_LOG("attr fgoto attr_value_sq");
+        fgoto attr_value_sq;
       };
       '/>' => {
-        tags_name_index.pop();
-
-        XML_LOG("attr fgoto main");
-        fgoto main;
+        if (!tags_name_index.empty()) {
+          tags_name_index.pop();
+        }
+        if (tags_name_index.empty()) {
+          XML_LOG("attr fgoto main");
+          fgoto main;
+        } else {
+          XML_LOG("attr fgoto tag_value");
+          fgoto tag_value;
+        }
       };
       '>' => { XML_LOG("attr fgoto tag_value"); fgoto tag_value; };
       any => error;
     *|;
 
-    attr_value := |*
-      ['"] => { XML_LOG("attr_value fgoto attr"); fgoto attr; };
-      [^'"]+ => { 
+    attr_value_dq := |*
+      '"' => { XML_LOG("attr_value_dq fgoto attr"); fgoto attr; };
+      [^"]+ => { 
+        XML_LOG(std::format("add attr value: {}={}", last_attr_name, std::string_view(ts, te - ts)));
+        attributes.emplace_back(last_attr_name, std::string_view(ts, te - ts));
+      };
+    *|;
+
+    attr_value_sq := |*
+      '\'' => { XML_LOG("attr_value_sq fgoto attr"); fgoto attr; };
+      [^']+ => { 
         XML_LOG(std::format("add attr value: {}={}", last_attr_name, std::string_view(ts, te - ts)));
         attributes.emplace_back(last_attr_name, std::string_view(ts, te - ts));
       };
@@ -188,24 +237,26 @@
           tag_value_view = html_decode_buffer.front();
         }
 
-        size_t index = tags_name_index.top();
-        if(!tags.empty() && tags.size() > index) {
-          auto& [tag_name, tag_value] = tags[index];
-          if(tag_value.empty()) {
-            tag_value = tag_value_view;
-            XML_LOG(std::format("set tag value[{}] {}: {}", index, tag_name, tag_value_view));
-          } else {
-            // If there is multiple text nodes, concatenate them
-            std::string concatenated_value;
-            concatenated_value = tag_value;
-            concatenated_value += tag_value_view;
-            html_decode_buffer.emplace_front(std::move(concatenated_value));
-            tag_value = html_decode_buffer.front();
-            XML_LOG(std::format("concat tag value[{}] {}: {}", index, tag_name, tag_value_view));
-            XML_LOG(std::format("final {}: {}", tag_name, tag_value));
-          }
+        if (!tags_name_index.empty()) {
+          size_t index = tags_name_index.top();
+          if(!tags.empty() && tags.size() > index) {
+            auto& [tag_name, tag_value] = tags[index];
+            if(tag_value.empty()) {
+              tag_value = tag_value_view;
+              XML_LOG(std::format("set tag value[{}] {}: {}", index, tag_name, tag_value_view));
+            } else {
+              // If there is multiple text nodes, concatenate them
+              std::string concatenated_value;
+              concatenated_value = tag_value;
+              concatenated_value += tag_value_view;
+              html_decode_buffer.emplace_front(std::move(concatenated_value));
+              tag_value = html_decode_buffer.front();
+              XML_LOG(std::format("concat tag value[{}] {}: {}", index, tag_name, tag_value_view));
+              XML_LOG(std::format("final {}: {}", tag_name, tag_value));
+            }
 
-          tag_values_str.append(tag_value_view);
+            tag_values_str.append(tag_value_view);
+          }
         }
 
         XML_LOG("tag_string_value fgoto tag_value");
@@ -234,15 +285,15 @@
       std::stack<size_t> tags_name_index;
       std::string_view last_attr_name;
 
-      // Ensure all tags are closed
-      if (!tags_name_index.empty()) {
-        error = true;
-      }
-
       // clang-format off
 	%% write init;
   %% write exec;
       // clang-format on
+
+      // Ensure all tags are closed
+      if (!tags_name_index.empty()) {
+        error = true;
+      }
 
       return error;
     }

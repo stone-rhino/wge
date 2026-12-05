@@ -20,6 +20,8 @@
  */
 #pragma once
 
+#include <algorithm>
+#include <cstdint>
 #include <forward_list>
 #include <list>
 #include <string_view>
@@ -62,7 +64,7 @@
     action skip {}
 
     action error {
-      JSON_LOG(std::format("error: {}", std::string_view(ts, 10)));
+      JSON_LOG(std::format("error: {}", std::string_view(ts, std::min<size_t>(10, pe - ts))));
       error = true;
       fbreak;
     }
@@ -167,7 +169,7 @@
         fcall value;
       };
       ']' => skip;
-      '"' ([^"] | ('\\"'))* '"' WS ':' => find_key;
+      '"' ([^"\\] | ('\\' any))* '"' WS ':' => find_key;
       any => error;
     *|;
 
@@ -188,8 +190,8 @@
       'true' => skip_boolean_value;
       'false' => skip_boolean_value;
       'null' => skip_null_value;
-      '-'? [0-9]+ '.'? [0-9]* => skip_number_value;
-      '"' ([^"] | ('\\"'))* '"' => add_string_value;
+      '-'? [0-9]+ ('.' [0-9]*)? ([eE] [+\-]? [0-9]+)? => skip_number_value;
+      '"' ([^"\\] | ('\\' any))* '"' => add_string_value;
       any => error;
     *|;
 
@@ -213,8 +215,8 @@
       'true' => skip_array_boolean_value;
       'false' => skip_array_boolean_value;
       'null' => skip_array_null_value;
-      '-'? [0-9]+ '.'? [0-9]* => skip_array_number_value;
-      '"' ([^"] | ('\\"'))* '"' => add_array_string_value;
+      '-'? [0-9]+ ('.' [0-9]*)? ([eE] [+\-]? [0-9]+)? => skip_array_number_value;
+      '"' ([^"\\] | ('\\' any))* '"' => add_array_string_value;
       any => error;
     *|;
 }%%
@@ -273,7 +275,7 @@ static bool parseJson(std::string_view input,
     action skip {}
 
     action error {
-      JSON_LOG(std::format("error: {}", std::string_view(ts, 10)));
+      JSON_LOG(std::format("error: {}", std::string_view(ts, std::min<size_t>(10, pe - ts))));
       error = true;
       fbreak;
     }
@@ -337,7 +339,7 @@ static bool parseJson(std::string_view input,
     key := |*
       # Try to buffer a complete key as much as possible, but also limit the length to prevent excessive memory usage.
       # A complete key is useful for finding key exactly.
-      ([^"] | '\\"'){1,1024} => {
+      ([^"\\] | ('\\' any)){1,1024} => {
         if(partial_pks == nullptr) {
           partial_pks = ts;
         }
@@ -347,6 +349,7 @@ static bool parseJson(std::string_view input,
         JSON_LOG(std::format("fgoto split_colon. key: {}", std::string_view(partial_pks, partial_pke)));
         fgoto split_colon;
       };
+      '\\' => error;
     *|;
 
     split_colon := |*
@@ -388,6 +391,8 @@ static bool parseJson(std::string_view input,
     number_value := |*
       [0-9] => {};
       '.' => {};
+      [eE] => {};
+      [+\-] => {};
       any => {
         JSON_LOG(std::format("skip_number_value."));
         insertKeyAndEmptyValue(key_value_map, key_value_linked, partial_pks, partial_pke, isInBuffer(partial_pks, state), extra_state);
@@ -397,7 +402,7 @@ static bool parseJson(std::string_view input,
     *|;
 
     string_value := |*
-      [^"] | '\\"' => {
+      [^"\\] | ('\\' any) => {
         if(partial_pvs == nullptr) {
           partial_pvs = ts;
         }
@@ -406,19 +411,20 @@ static bool parseJson(std::string_view input,
       '"' => {
         std::string_view key_view(partial_pks, partial_pke);
         std::string_view value_view(partial_pvs, partial_pve);
-        std::string buffer;
+        std::string key_buffer;
+        std::string value_buffer;
 
         // Insert the key-value pair
         if(extra_state->in_partial_) {
           // Decode the key
-          jsDecodeStream(key_view, buffer, *extra_state->js_decode_key_state_, true);
-          extra_state->escape_buffer_.emplace_front(std::move(buffer));
+          jsDecodeStream(key_view, key_buffer, *extra_state->js_decode_key_state_, true);
+          extra_state->escape_buffer_.emplace_front(std::move(key_buffer));
           key_view = extra_state->escape_buffer_.front();
           extra_state->js_decode_key_state_ = jsDecodeNewStream();
 
           // Decode the value
-          jsDecodeStream(value_view, buffer, *extra_state->js_decode_value_state_, true);
-          extra_state->escape_buffer_.emplace_front(std::move(buffer));
+          jsDecodeStream(value_view, value_buffer, *extra_state->js_decode_value_state_, true);
+          extra_state->escape_buffer_.emplace_front(std::move(value_buffer));
           value_view = extra_state->escape_buffer_.front();
           extra_state->js_decode_value_state_= jsDecodeNewStream();
 
@@ -427,23 +433,23 @@ static bool parseJson(std::string_view input,
           // Decode the key
           bool isKeyInBuffer = isInBuffer(partial_pks, state);
           if(isKeyInBuffer) {
-            if(jsDecode(key_view, buffer)) {
-              extra_state->escape_buffer_.emplace_front(std::move(buffer));
+            if(jsDecode(key_view, key_buffer)) {
+              extra_state->escape_buffer_.emplace_front(std::move(key_buffer));
               key_view = extra_state->escape_buffer_.front();
             } else {
               extra_state->escape_buffer_.emplace_front(std::string(key_view));
               key_view = extra_state->escape_buffer_.front();
             } 
           } else {
-            if(jsDecode(key_view, buffer)) {
-              extra_state->escape_buffer_.emplace_front(std::move(buffer));
+            if(jsDecode(key_view, key_buffer)) {
+              extra_state->escape_buffer_.emplace_front(std::move(key_buffer));
               key_view = extra_state->escape_buffer_.front();
             }
           }
 
           // Decode the value
-          if(jsDecode(value_view, buffer)) {
-            extra_state->escape_buffer_.emplace_front(std::move(buffer));
+          if(jsDecode(value_view, value_buffer)) {
+            extra_state->escape_buffer_.emplace_front(std::move(value_buffer));
             value_view = extra_state->escape_buffer_.front();
           }
 
@@ -462,6 +468,7 @@ static bool parseJson(std::string_view input,
         JSON_LOG(std::format("add_string_value. insert key-value: {}: {}", key_view, value_view));
         fgoto value;
       };
+      '\\' => error;
     *|;
 
     array := |*
@@ -492,6 +499,8 @@ static bool parseJson(std::string_view input,
     array_number_value := |*
       [0-9] => {};
       '.' => {};
+      [eE] => {};
+      [+\-] => {};
       any => {
         fhold;
         fgoto array;
@@ -499,7 +508,7 @@ static bool parseJson(std::string_view input,
     *|;
 
     array_string_value := |*
-      [^"] | '\\"' => {
+      [^"\\] | ('\\' any) => {
         if(partial_pvs == nullptr) {
           partial_pvs = ts;
         }
@@ -538,6 +547,7 @@ static bool parseJson(std::string_view input,
         JSON_LOG(std::format("add_string_value. insert key-value: {}: {}", "", value_view));
         fgoto array;
       };
+      '\\' => error;
     *|;
 }%%
 
@@ -566,11 +576,13 @@ parseJsonNewStream() {
 }
 
 static bool isInBuffer(const char* p, Wge::Transformation::StreamState& state) {
-  if(p >= state.buffer_.data() &&
-     p < state.buffer_.data() + state.buffer_.size()) {
-    return true;
+  if (!p || state.buffer_.empty()) {
+    return false;
   }
-  return false;
+  const auto addr = reinterpret_cast<std::uintptr_t>(p);
+  const auto begin = reinterpret_cast<std::uintptr_t>(state.buffer_.data());
+  const auto end = begin + state.buffer_.size();
+  return addr >= begin && addr < end;
 }
 
 static void insertKeyAndEmptyValue(std::unordered_multimap<std::string_view, std::string_view>& key_value_map,
@@ -657,6 +669,12 @@ parseJsonStream(std::string_view input,
   recoverStreamState(state, input, ps, pe, eof, p, cs, act, ts, te, end_stream);
   %% write exec;
       // clang-format on
+
+      if (error) {
+        state.buffer_.clear();
+        state.state_.set(static_cast<size_t>(StreamState::State::INVALID));
+        return StreamResult::INVALID_INPUT;
+      }
 
       std::string_view partial_key_view;
       std::string_view partial_value_view;

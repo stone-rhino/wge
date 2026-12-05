@@ -21,6 +21,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cctype>
 #include <string_view>
 
 #ifndef ENABLE_MULTI_PART_DEBUG_LOG
@@ -201,7 +202,8 @@ static std::string_view parseContentType(std::string_view input,
       header_name.remove_suffix(1);
       std::string lower_header_name;
       lower_header_name.reserve(header_name.size());
-      std::transform(header_name.begin(), header_name.end(), std::back_inserter(lower_header_name), ::tolower);
+      std::transform(header_name.begin(), header_name.end(), std::back_inserter(lower_header_name),
+                     [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
       if(lower_header_name == "content-disposition") {
         is_content_disposition = true;
       } else {
@@ -337,6 +339,8 @@ static std::string_view parseContentType(std::string_view input,
           error_code.set(MultipartStrictError::ErrorType::DataAfter);
           fbreak;
         }
+      } else {
+        value_len += static_cast<size_t>(te - ts);
       }
     };
     any => { ++value_len; };
