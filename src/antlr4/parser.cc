@@ -21,6 +21,7 @@
 #include "parser.h"
 
 #include <array>
+#include <cctype>
 #include <format>
 #include <fstream>
 #include <string_view>
@@ -85,6 +86,11 @@ Parser::Parser() : visitor_(std::make_unique<Visitor>(this)) {
 Parser::~Parser() = default;
 
 std::expected<bool, std::string> Parser::loadFromFile(const std::string& file_path) {
+  constexpr size_t kMaxIncludeDepth = 64;
+  if (curr_load_file_.size() >= kMaxIncludeDepth) {
+    return std::unexpected(std::format("include depth limit exceeded while loading {}", file_path));
+  }
+
   // Init
   std::ifstream ifs(file_path);
   if (!ifs.is_open()) {
@@ -125,8 +131,11 @@ std::expected<bool, std::string> Parser::loadFromFile(const std::string& file_pa
   }
 
   // Visit
+  const bool prev_visit_state = visitor_->shouldVisitNextChildState();
+  visitor_->resetVisitState();
   std::string error;
   TRY_NOCATCH(error = std::any_cast<std::string>(visitor_->visit(tree)));
+  visitor_->restoreVisitState(prev_visit_state);
 
   curr_load_file_.pop();
 
@@ -163,8 +172,11 @@ std::expected<bool, std::string> Parser::load(const std::string& directive) {
   }
 
   // visit
+  const bool prev_visit_state = visitor_->shouldVisitNextChildState();
+  visitor_->resetVisitState();
   std::string error;
   TRY_NOCATCH(error = std::any_cast<std::string>(visitor_->visit(tree)));
+  visitor_->restoreVisitState(prev_visit_state);
 
   if (!error.empty()) {
     return std::unexpected(error);
@@ -515,7 +527,7 @@ void Parser::clearRuleIdIndex(RuleIndex rule_index) {
   }
 }
 
-void Parser::clearRuleMsgIndex(RuleIndex rule_index) {
+void Parser::clearRuleMsgIndex(RuleIndex rule_index, bool shift_following) {
   if (rule_index.index_ == -1) {
     return;
   }
@@ -527,6 +539,10 @@ void Parser::clearRuleMsgIndex(RuleIndex rule_index) {
     }
     return false;
   });
+
+  if (!shift_following) {
+    return;
+  }
 
   // Update other msg indexes
   for (auto& msg_index : rules_index_msg_) {
@@ -623,7 +639,8 @@ std::optional<size_t> Parser::getTxVariableIndex(const std::string& ns, const st
   // The name is case insensitive
   std::string less_case_name;
   less_case_name.reserve(name.size());
-  std::transform(name.begin(), name.end(), std::back_inserter(less_case_name), ::tolower);
+  std::transform(name.begin(), name.end(), std::back_inserter(less_case_name),
+                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
 
   auto iter_ns = tx_variable_index_.find(ns);
   if (iter_ns != tx_variable_index_.end()) {

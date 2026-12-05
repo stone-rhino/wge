@@ -133,7 +133,7 @@ public:
   void setRuleMsgIndex(RuleIndex rule_index);
   void setRuleTagIndex(RuleIndex rule_index, std::string_view tag);
   void clearRuleIdIndex(RuleIndex rule_index);
-  void clearRuleMsgIndex(RuleIndex rule_index);
+  void clearRuleMsgIndex(RuleIndex rule_index, bool shift_following = true);
   void clearRuleTagIndex(RuleIndex rule_index);
   void updateMarker(RuleIndex rule_index);
   void updateRuleIndex(RuleIndex rule_index);
@@ -159,7 +159,7 @@ private:
   std::array<std::optional<Rule>, PHASE_TOTAL> default_actions_rules_;
   EngineConfig engine_config_;
   AuditLogConfig audit_log_config_;
-  ParseXmlIntoArgsOption parse_xml_into_args_option_;
+  ParseXmlIntoArgsOption parse_xml_into_args_option_{ParseXmlIntoArgsOption::Off};
   std::unordered_map<uint64_t, RuleIndex> rules_index_id_;
   std::unordered_multimap<std::string_view, RuleIndex> rules_index_msg_;
   std::unordered_multimap<std::string_view, RuleIndex> rules_index_tag_;
