@@ -1619,10 +1619,10 @@ std::any Visitor::visitAction_non_disruptive_setvar_increase(
 
   // If the value is all of digits, then convert the value_variant to int. Otherwise, convert the
   // value_variant to string.
+  std::string value_string;
   Common::Variant value_variant;
   if (!value_macro.value()) {
-    std::string value_string = ctx->VAR_VALUE()->getText();
-    Common::Variant variant;
+    value_string = ctx->VAR_VALUE()->getText();
     if (std::all_of(value_string.begin(), value_string.end(), ::isdigit)) {
       value_variant = ::atoll(value_string.c_str());
     } else {
@@ -1686,10 +1686,10 @@ std::any Visitor::visitAction_non_disruptive_setvar_decrease(
 
   // If the value is all of digits, then convert the value_variant to int. Otherwise, convert the
   // value_variant to string.
+  std::string value_string;
   Common::Variant value_variant;
   if (!value_macro.value()) {
-    std::string value_string = ctx->VAR_VALUE()->getText();
-    Common::Variant variant;
+    value_string = ctx->VAR_VALUE()->getText();
     if (std::all_of(value_string.begin(), value_string.end(), ::isdigit)) {
       value_variant = ::atoll(value_string.c_str());
     } else {
