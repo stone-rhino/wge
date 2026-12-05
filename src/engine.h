@@ -28,6 +28,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "common/engine_metrics.h"
 #include "common/log.h"
 #include "common/property_store.h"
 #include "common/regex_prefilter.h"
@@ -186,6 +187,12 @@ public:
   }
 
   Common::EvaluationBudgetMetrics& evaluationBudgetMetrics() const { return budget_metrics_; }
+
+  Common::EngineMetrics& metrics() const { return metrics_; }
+  void setMetricsEnabled(bool enabled) noexcept {
+    metrics_enabled_.store(enabled, std::memory_order_relaxed);
+  }
+  bool metricsEnabled() const noexcept { return metrics_enabled_.load(std::memory_order_relaxed); }
 
   /**
    * Zero-startup-cost, sound per-phase rule gate built during Engine::init().
@@ -391,6 +398,8 @@ private:
 
   mutable PersistentStorage::Storage storage_;
   mutable Common::EvaluationBudgetMetrics budget_metrics_;
+  mutable Common::EngineMetrics metrics_;
+  std::atomic<bool> metrics_enabled_{false};
   Common::EvaluationBudgetConfig evaluation_budget_config_;
   bool has_evaluation_budget_override_{false};
 

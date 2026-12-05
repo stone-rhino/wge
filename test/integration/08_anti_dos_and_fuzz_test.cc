@@ -612,5 +612,72 @@ TEST(AntiDosAndFuzzTest, StructureAwareMutationFuzzer100k) {
             << " status=PASS" << std::endl;
 }
 
+TEST(AntiDosAndFuzzTest, TransactionAntiDosWiringAndEngineMetricsIntegration) {
+  const std::string directive = R"SECLANG(
+      SecRuleEngine On
+      SecRequestBodyAccess On
+      SecRule ARGS:block "@streq 1" "id:8801,phase:1,deny,status:403,nolog,t:none"
+      SecRule REQUEST_HEADERS:Content-Type "@beginsWith application/xml" "id:8802,phase:1,pass,nolog,t:none,t:lowercase,ctl:requestBodyProcessor=XML"
+      SecRule ARGS "@contains never_seen_marker" "id:8803,phase:2,pass,nolog,t:none"
+  )SECLANG";
+
+  Engine engine(spdlog::level::off);
+  ASSERT_TRUE(engine.load(directive).has_value());
+  engine.init();
+
+  auto& cfg = const_cast<EngineConfig&>(engine.config());
+  cfg.max_query_params_ = 12;
+  cfg.max_multipart_parts_ = 4;
+  cfg.max_xml_depth_ = 8;
+  engine.setMetricsEnabled(true);
+
+  // 1) Query flood capped via EngineConfig::max_query_params_ and recorded in EngineMetrics.
+  {
+    const std::string flood_uri = "/search?" + buildQueryString(100);
+    auto tx = engine.makeTransaction();
+    tx->processUri(flood_uri, "GET", "1.1");
+    EXPECT_TRUE(tx->processRequestHeaders(nullptr, nullptr, 0));
+    EXPECT_TRUE(tx->processRequestBody(""));
+    EXPECT_TRUE(tx->isAntiDosTriggered());
+    EXPECT_EQ(tx->getRequestLineInfo().query_params_.getLinked().size(), 12u);
+  }
+
+  // 2) Multipart flood capped via EngineConfig::max_multipart_parts_.
+  {
+    const std::string ct = "multipart/form-data; boundary=----WgeWire";
+    const std::string mp_body = buildMultiPartBody(25, "----WgeWire");
+    auto find_fn = [&ct](const std::string& key) -> std::vector<std::string_view> {
+      if (key == "content-type") {
+        return {ct};
+      }
+      return {};
+    };
+    auto tx = engine.makeTransaction();
+    tx->processUri("/upload", "POST", "1.1");
+    EXPECT_TRUE(tx->processRequestHeaders(find_fn, nullptr, 1));
+    EXPECT_TRUE(tx->processRequestBody(mp_body));
+    EXPECT_TRUE(tx->isAntiDosTriggered());
+    EXPECT_EQ(tx->getBodyMultiPart().getNameValueLinked().size(), 4u);
+  }
+
+  // 3) Blocked request + reset() lifecycle records interrupted transaction cleanly and clears flag.
+  {
+    auto tx = engine.makeTransaction();
+    tx->processUri("/deny?block=1", "GET", "1.1");
+    EXPECT_FALSE(tx->processRequestHeaders(nullptr, nullptr, 0));
+    EXPECT_TRUE(tx->isInterrupted());
+    tx->reset();
+    EXPECT_FALSE(tx->isInterrupted());
+    EXPECT_FALSE(tx->isAntiDosTriggered());
+    // Idle transaction destroyed without activity must not double-count.
+  }
+
+  const auto snap = engine.metrics().snapshot();
+  EXPECT_EQ(snap.transactions_total, 3u);
+  EXPECT_EQ(snap.transactions_interrupted, 1u);
+  EXPECT_EQ(snap.anti_dos_triggered, 2u);
+  EXPECT_GT(snap.rules_evaluated + snap.rules_gated_skipped, 0u);
+}
+
 } // namespace Integration
 } // namespace Wge

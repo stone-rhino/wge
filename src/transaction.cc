@@ -62,28 +62,44 @@ Transaction::Transaction(const Engine& engin, std::shared_ptr<Common::PropertySt
   }
 }
 
-Transaction::~Transaction() = default;
+inline void Transaction::flushEngineMetrics() {
+  if (!engine_.metricsEnabled() || metrics_recorded_)
+    [[likely]] { return; }
+  const bool anti_dos = isAntiDosTriggered();
+  const bool has_activity = !request_line_.empty() || !request_body_.empty() ||
+                            !response_body_.empty() || stats_.rules_evaluated > 0 ||
+                            stats_.rules_gated_skipped > 0 || is_interrupted_ || anti_dos;
+  if (has_activity) {
+    engine_.metrics().recordTransaction(stats_, is_interrupted_, anti_dos);
+    metrics_recorded_ = true;
+  }
+}
+
+Transaction::~Transaction() { flushEngineMetrics(); }
 
 void Transaction::reset() {
+  flushEngineMetrics();
   // Flush evaluation budget metrics for the finished request and start a clean budget.
   evaluation_budget_.reset(engine_.evaluationBudget(), &engine_.evaluationBudgetMetrics());
   stats_.reset();
+  is_interrupted_ = false;
+  metrics_recorded_ = false;
 
   // Reset HTTP extractor, connection, request/response lines, and bodies.
   extractor_ = HttpExtractor{};
   connection_info_ = ConnectionInfo{};
   request_line_ = {};
-  if (!request_line_info_.query_params_.getLinked().empty()) {
-    request_line_info_ = RequestLineInfo{};
-  } else {
-    request_line_info_.method_ = {};
-    request_line_info_.uri_raw_ = {};
-    request_line_info_.uri_ = {};
-    request_line_info_.relative_uri_ = {};
-    request_line_info_.query_ = {};
-    request_line_info_.protocol_ = {};
-    request_line_info_.version_ = {};
-    request_line_info_.base_name_ = {};
+  request_line_info_.method_ = {};
+  request_line_info_.uri_raw_ = {};
+  request_line_info_.uri_ = {};
+  request_line_info_.relative_uri_ = {};
+  request_line_info_.query_ = {};
+  request_line_info_.protocol_ = {};
+  request_line_info_.version_ = {};
+  request_line_info_.base_name_ = {};
+  if (!request_line_info_.query_params_.getLinked().empty() ||
+      request_line_info_.query_params_.isParamLimitExceeded()) {
+    request_line_info_.query_params_.clear();
   }
   response_line_info_ = ResponseLineInfo{};
   request_body_ = {};
@@ -255,7 +271,8 @@ void Transaction::processUri(std::string_view uri, std::string_view method,
   uri_parser.init(uri, request_line_info_, string_pool_);
 
   // Init the query params
-  request_line_info_.query_params_.init(request_line_info_.query_, string_pool_);
+  request_line_info_.query_params_.init(request_line_info_.query_, string_pool_,
+                                        engine_.config().max_query_params_);
 
   WGE_LOG_TRACE("method: {}, uri: {}, query: {}, protocol: {}, version: {}",
                 request_line_info_.method_, request_line_info_.uri_, request_line_info_.query_,
@@ -313,6 +330,8 @@ bool Transaction::processRequestHeaders(HeaderFind request_header_find,
   }
 
   bool result = process(1);
+  if (!result)
+    [[unlikely]] { is_interrupted_ = true; }
 
   // Reset the log callback and additional condition
   log_callback_ = nullptr;
@@ -340,7 +359,8 @@ bool Transaction::processRequestBody(std::string_view body, LogCallback log_call
       // Do nothing
     } break;
     case BodyProcessorType::UrlEncoded: {
-      body_query_param_.emplace().init(request_body_, string_pool_);
+      body_query_param_.emplace().init(request_body_, string_pool_,
+                                       engine_.config().max_query_params_);
     } break;
     case BodyProcessorType::MultiPart: {
       std::string_view content_type;
@@ -351,11 +371,12 @@ bool Transaction::processRequestBody(std::string_view body, LogCallback log_call
         }
       }
       body_multi_part_.emplace().init(content_type, request_body_,
-                                      engine_.config().upload_file_limit_);
+                                      engine_.config().upload_file_limit_,
+                                      engine_.config().max_multipart_parts_);
     } break;
     case BodyProcessorType::Xml: {
       auto& xml = body_xml_.emplace();
-      xml.init(request_body_, string_pool_);
+      xml.init(request_body_, string_pool_, engine_.config().max_xml_depth_);
       auto option = getParseXmlIntoArgs();
       if (option != ParseXmlIntoArgsOption::Off) {
         if (!body_query_param_.has_value()) {
@@ -377,6 +398,8 @@ bool Transaction::processRequestBody(std::string_view body, LogCallback log_call
   }
 
   bool result = process(2);
+  if (!result)
+    [[unlikely]] { is_interrupted_ = true; }
 
   // Reset the log callback and additional condition
   log_callback_ = nullptr;
@@ -407,6 +430,8 @@ bool Transaction::processResponseHeaders(std::string_view status_code, std::stri
   additional_cond_user_data_ = additional_cond_user_data;
 
   bool result = process(3);
+  if (!result)
+    [[unlikely]] { is_interrupted_ = true; }
 
   // Reset the log callback and additional condition
   log_callback_ = nullptr;
@@ -428,6 +453,8 @@ bool Transaction::processResponseBody(std::string_view body, LogCallback log_cal
   additional_cond_user_data_ = additional_cond_user_data;
 
   bool result = process(4);
+  if (!result)
+    [[unlikely]] { is_interrupted_ = true; }
 
   // Reset the log callback and additional condition
   log_callback_ = nullptr;

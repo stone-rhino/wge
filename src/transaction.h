@@ -872,6 +872,13 @@ public:
   const Common::EvaluationBudget& evaluationBudget() const { return evaluation_budget_; }
   const Common::TransactionStats& stats() const { return stats_; }
   Common::TransactionStats& mutableStats() { return stats_; }
+  bool isInterrupted() const noexcept { return is_interrupted_; }
+  bool isAntiDosTriggered() const noexcept {
+    return request_line_info_.query_params_.isParamLimitExceeded() ||
+           (body_query_param_.has_value() && body_query_param_->isParamLimitExceeded()) ||
+           (body_multi_part_.has_value() && body_multi_part_->isPartLimitExceeded()) ||
+           (body_xml_.has_value() && body_xml_->isDepthLimitExceeded());
+  }
   AdditionalCondCallback getAdditionalCond() const { return additional_cond_; }
   void* getAdditionalCondUserdata() const { return additional_cond_user_data_; }
 
@@ -925,6 +932,7 @@ private:
   void initCookies() const;
   void initRequestHeadersList() const;
   void initResponseHeadersList() const;
+  inline void flushEngineMetrics();
   inline std::optional<bool> doDisruptive(const Rule& rule, const Rule* default_action);
 
   // Http transaction data
@@ -1198,6 +1206,8 @@ private:
   std::shared_ptr<Common::PropertyStore> property_store_;
   Common::EvaluationBudget evaluation_budget_;
   Common::TransactionStats stats_;
+  bool is_interrupted_{false};
+  bool metrics_recorded_{false};
 };
 
 using TransactionPtr = std::unique_ptr<Transaction>;
