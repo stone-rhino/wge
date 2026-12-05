@@ -21,11 +21,14 @@
 #pragma once
 
 #include <bitset>
+#include <chrono>
 #include <optional>
 #include <string>
 #include <vector>
 
 #include <stdint.h>
+
+#include "common/evaluation_budget.h"
 
 namespace Wge {
 // There are five phases in the ModSecurity engine
@@ -133,6 +136,16 @@ struct EngineConfig {
   // Configures the directory where the PMF files will be serialized.
   // This is used to persist the PMF files across restarts to improve the initialization time.
   std::string pmf_serialize_dir_;
+
+  // Envoy inline-proxy CPU / wall-clock per-transaction evaluation budget guardrail.
+  // Default: disabled (max_steps = 0, max_duration_ns = 0).
+  Common::EvaluationBudgetConfig evaluation_budget_;
+
+  // Envoy inline-proxy bounded PersistentStorage limits (0 = unlimited, backwards-compatible).
+  size_t persistent_storage_max_collections_per_type_{0};
+  size_t persistent_storage_max_entries_per_collection_{0};
+  std::chrono::milliseconds persistent_storage_collection_ttl_{0};
+  std::chrono::milliseconds persistent_storage_default_entry_ttl_{0};
 };
 
 /**
