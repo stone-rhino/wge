@@ -185,6 +185,13 @@ public:
     return transforms_;
   }
   std::vector<std::unique_ptr<Transformation::TransformBase>>& transforms() { return transforms_; }
+  const std::vector<const Transformation::TransformBase*>& effectiveTransforms() const {
+    return effective_transforms_;
+  }
+  bool hasChain() const { return chain_ != nullptr; }
+  bool hasUnmatchedChain() const {
+    return chain_ != nullptr && (unmatchedChain() || unmatchedMultiChain());
+  }
   bool isIgnoreDefaultTransform() const {
     return flags_.test(static_cast<size_t>(Flags::IGNORE_DEFAULT_TRANSFORM));
   }

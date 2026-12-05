@@ -185,7 +185,8 @@ bool Rule::evaluate(Transaction& t) const {
       return evaluateWithMultiMatch(t);
     }
 
-  Common::EvaluateResults result;
+  Common::EvaluateResults stack_result;
+  Common::EvaluateResults& result = (chain_index_ == -1) ? t.getRuleEvalScratch() : stack_result;
   Common::EvaluateElement transformed_value;
   Transaction::TransformList transform_list;
   Operator::OperatorBase::Results op_results;
@@ -206,8 +207,8 @@ bool Rule::evaluate(Transaction& t) const {
       bool transformed = false;
       if (has_transforms && IS_STRING_VIEW_VARIANT(variable_value.variant_))
         [[likely]] {
-          transformed_value.clear();
           if (need_push_matched) {
+            transformed_value.clear();
             transform_list.clear();
           }
           // Evaluate the transformations

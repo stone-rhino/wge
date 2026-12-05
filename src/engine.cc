@@ -20,10 +20,22 @@
  */
 #include "engine.h"
 
+#include <algorithm>
+#include <limits>
+
 #include "action/ctl.h"
 #include "antlr4/parser.h"
 #include "common/assert.h"
 #include "common/log.h"
+#include "common/string.h"
+#include "operator/begins_with.h"
+#include "operator/contains.h"
+#include "operator/ends_with.h"
+#include "operator/pm.h"
+#include "operator/rx.h"
+#include "operator/streq.h"
+#include "operator/within.h"
+#include "variable/collection_base.h"
 
 std::thread::id main_thread_id;
 
@@ -66,7 +78,8 @@ std::expected<bool, std::string> Engine::updatePropertyStore(const std::string& 
     return std::unexpected<std::string>(result.error());
   }
 
-  property_store_ = std::move(new_property_store);
+  property_store_.store(std::move(new_property_store), std::memory_order_release);
+  has_property_store_.store(true, std::memory_order_release);
   return true;
 }
 
@@ -76,6 +89,16 @@ void Engine::init() {
   ASSERT_IS_MAIN_THREAD();
 
   initRules();
+
+  default_tx_var_size_ = 0;
+  has_extra_tx_namespaces_ = false;
+  for (const auto& [ns, sz] : parser_->getTxVariableIndexSize()) {
+    if (ns.empty()) {
+      default_tx_var_size_ = sz;
+    } else {
+      has_extra_tx_namespaces_ = true;
+    }
+  }
 
   is_init_ = true;
 }
@@ -94,9 +117,12 @@ const std::vector<Rule>& Engine::rules(RulePhaseType phase) const {
 TransactionPtr Engine::makeTransaction() const {
   assert(is_init_);
 
-  // Create a new transaction
-  // Each transaction has its own property store snapshot
-  return std::unique_ptr<Transaction>(new Transaction(*this, property_store_.load()));
+  // Lock-free fast path avoids atomic<shared_ptr>::load() spinlock contention when no property
+  // store is configured.
+  std::shared_ptr<Common::PropertyStore> prop_store;
+  if (has_property_store_.load(std::memory_order_acquire))
+    [[unlikely]] { prop_store = property_store_.load(std::memory_order_acquire); }
+  return std::unique_ptr<Transaction>(new Transaction(*this, std::move(prop_store)));
 }
 
 const EngineConfig& Engine::config() const { return parser_->engineConfig(); }
@@ -200,6 +226,353 @@ void Engine::initRules() {
         }
       }
     }
+
+    initPhaseGate(phase);
   }
+}
+
+namespace {
+bool classifyGateVariable(const Variable::VariableBase& var, uint32_t& out_mask) {
+  using Gate = Engine::PhaseRuleGate;
+  if (var.isCounter() || var.isNot()) {
+    return false;
+  }
+  const auto* col = dynamic_cast<const Variable::CollectionBase*>(&var);
+  if (col && col->subNameType() == Variable::CollectionBase::SubNameType::Macro) {
+    return false;
+  }
+
+  const std::string_view name = var.mainName();
+  if ((name == "REQUEST_HEADERS_NAMES" || name == "RESPONSE_HEADERS_NAMES") && col &&
+      !col->subName().empty() &&
+      col->subNameType() == Variable::CollectionBase::SubNameType::Literal) {
+    // RequestHeadersBase/ResponseHeadersBase::evaluateSpecify returns sub_name_ directly, whose
+    // case may differ from header names returned by traversal.
+    return false;
+  }
+  if (name == "ARGS") {
+    out_mask = (1U << Gate::kBucketArgsGet) | (1U << Gate::kBucketArgsPost);
+  } else if (name == "ARGS_GET") {
+    out_mask = (1U << Gate::kBucketArgsGet);
+  } else if (name == "ARGS_POST") {
+    out_mask = (1U << Gate::kBucketArgsPost);
+  } else if (name == "ARGS_NAMES") {
+    out_mask = (1U << Gate::kBucketArgsGetNames) | (1U << Gate::kBucketArgsPostNames);
+  } else if (name == "ARGS_GET_NAMES") {
+    out_mask = (1U << Gate::kBucketArgsGetNames);
+  } else if (name == "ARGS_POST_NAMES") {
+    out_mask = (1U << Gate::kBucketArgsPostNames);
+  } else if (name == "REQUEST_COOKIES") {
+    out_mask = (1U << Gate::kBucketRequestCookies);
+  } else if (name == "REQUEST_COOKIES_NAMES") {
+    out_mask = (1U << Gate::kBucketRequestCookiesNames);
+  } else if (name == "REQUEST_HEADERS") {
+    out_mask = (1U << Gate::kBucketRequestHeaders);
+  } else if (name == "REQUEST_HEADERS_NAMES") {
+    out_mask = (1U << Gate::kBucketRequestHeadersNames);
+  } else if (name == "REQUEST_FILENAME" || name == "PATH_INFO") {
+    out_mask = (1U << Gate::kBucketRequestFilename);
+  } else if (name == "REQUEST_BASENAME") {
+    out_mask = (1U << Gate::kBucketRequestBasename);
+  } else if (name == "REQUEST_URI") {
+    out_mask = (1U << Gate::kBucketRequestUri);
+  } else if (name == "REQUEST_URI_RAW") {
+    out_mask = (1U << Gate::kBucketRequestUriRaw);
+  } else if (name == "QUERY_STRING") {
+    out_mask = (1U << Gate::kBucketQueryString);
+  } else if (name == "REQUEST_LINE") {
+    out_mask = (1U << Gate::kBucketRequestLine);
+  } else if (name == "REQUEST_METHOD") {
+    out_mask = (1U << Gate::kBucketRequestMethod);
+  } else if (name == "REQUEST_PROTOCOL") {
+    out_mask = (1U << Gate::kBucketRequestProtocol);
+  } else if (name == "REQUEST_BODY") {
+    out_mask = (1U << Gate::kBucketRequestBody);
+  } else if (name == "XML") {
+    out_mask = (1U << Gate::kBucketXml);
+  } else if (name == "FILES") {
+    out_mask = (1U << Gate::kBucketFiles);
+  } else if (name == "FILES_NAMES") {
+    out_mask = (1U << Gate::kBucketFilesNames);
+  } else if (name == "RESPONSE_HEADERS" || name == "RESPONSE_CONTENT_TYPE") {
+    out_mask = (1U << Gate::kBucketResponseHeaders);
+  } else if (name == "RESPONSE_HEADERS_NAMES") {
+    out_mask = (1U << Gate::kBucketResponseHeadersNames);
+  } else if (name == "RESPONSE_BODY") {
+    out_mask = (1U << Gate::kBucketResponseBody);
+  } else if (name == "RESPONSE_STATUS") {
+    out_mask = (1U << Gate::kBucketResponseStatus);
+  } else if (name == "RESPONSE_PROTOCOL") {
+    out_mask = (1U << Gate::kBucketResponseProtocol);
+  } else {
+    return false;
+  }
+  return true;
+}
+
+bool analyzeTransformChain(const std::vector<const Transformation::TransformBase*>& transforms,
+                           uint8_t& out_flags, Common::ByteMask256& out_bailout) {
+  using Gate = Engine::PhaseRuleGate;
+  out_flags = 0;
+  out_bailout = Common::ByteMask256{};
+  for (const auto* tr : transforms) {
+    const std::string_view name(tr->name());
+    if (name == "lowercase") {
+      out_flags |= Gate::kTfFoldLower;
+    } else if (name == "removeNulls" || name == "removeWhitespace" || name == "trim" ||
+               name == "trimLeft" || name == "trimRight" || name == "removeComments" ||
+               name == "removeCommentsChar" || name == "normalizePath" || name == "normalisePath") {
+      // Delete-only / path-shrinking transforms: output bytes subset of input bytes, len <= input.
+    } else if (name == "compressWhiteSpace") {
+      out_flags |= Gate::kTfAddSpaceOnWs;
+    } else if (name == "replaceComments") {
+      out_flags |= Gate::kTfAddSpaceOnComment;
+    } else if (name == "replaceNulls") {
+      out_flags |= Gate::kTfAddSpaceOnNull;
+    } else if (name == "normalizePathWin" || name == "normalisePathWin") {
+      out_flags |= Gate::kTfAddSlashOnBackslash;
+    } else if (name == "cmdLine") {
+      out_flags |= Gate::kTfFoldLower | Gate::kTfAddSpaceOnCmdLine;
+    } else if (name == "utf8ToUnicode") {
+      out_bailout.setNonAscii();
+      out_flags |= Gate::kTfHasBailout;
+    } else if (name == "urlDecodeUni" || name == "urlDecode") {
+      out_bailout.set('%');
+      out_flags |= Gate::kTfHasBailout | Gate::kTfAddSpaceOnPlus;
+    } else if (name == "htmlEntityDecode") {
+      out_bailout.set('&');
+      out_flags |= Gate::kTfHasBailout;
+    } else if (name == "jsDecode" || name == "cssDecode" || name == "escapeSeqDecode") {
+      out_bailout.set('\\');
+      out_flags |= Gate::kTfHasBailout;
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
+
+void addSelectiveLiteralMasks(std::string_view lit, Common::ByteMask256 out_masks[3],
+                              uint8_t& out_count) {
+  out_count = 0;
+  for (unsigned char c : lit) {
+    Common::ByteMask256 m;
+    m.set(c);
+    bool dup = false;
+    for (uint8_t i = 0; i < out_count; ++i) {
+      if (out_masks[i] == m) {
+        dup = true;
+        break;
+      }
+    }
+    if (dup) {
+      continue;
+    }
+    if (out_count < 3) {
+      out_masks[out_count++] = m;
+    } else {
+      uint8_t worst = 0;
+      int worst_score = out_masks[0].selectivityScore();
+      for (uint8_t i = 1; i < 3; ++i) {
+        int s = out_masks[i].selectivityScore();
+        if (s > worst_score) {
+          worst_score = s;
+          worst = i;
+        }
+      }
+      if (m.selectivityScore() < worst_score) {
+        out_masks[worst] = m;
+      }
+    }
+  }
+  for (uint8_t i = 0; i < out_count; ++i) {
+    for (uint8_t j = i + 1; j < out_count; ++j) {
+      if (out_masks[j].selectivityScore() < out_masks[i].selectivityScore()) {
+        std::swap(out_masks[i], out_masks[j]);
+      }
+    }
+  }
+}
+
+bool extractOperatorPrefilter(const Operator::OperatorBase* op, uint16_t& out_min_len,
+                              Common::ByteMask256 out_masks[3], uint8_t& out_mask_count) {
+  out_min_len = 0;
+  out_mask_count = 0;
+
+  if (const auto* rx = dynamic_cast<const Operator::Rx*>(op)) {
+    if (const Common::RegexPrefilter* pf = rx->prefilter()) {
+      out_min_len = static_cast<uint16_t>(
+          std::min<size_t>(pf->minLen(), std::numeric_limits<uint16_t>::max()));
+      out_mask_count = pf->maskCount();
+      for (uint8_t i = 0; i < out_mask_count; ++i) {
+        out_masks[i] = pf->reqMask(i);
+      }
+      return out_min_len > 0 || out_mask_count > 0;
+    }
+    if (rx->isLiteralScanner()) {
+      Common::RegexPrefilter pf = Common::RegexPrefilter::compile(rx->literalValue(), false);
+      out_min_len = static_cast<uint16_t>(
+          std::min<size_t>(pf.minLen(), std::numeric_limits<uint16_t>::max()));
+      out_mask_count = pf.maskCount();
+      for (uint8_t i = 0; i < out_mask_count; ++i) {
+        out_masks[i] = pf.reqMask(i);
+      }
+      return out_min_len > 0 || out_mask_count > 0;
+    }
+    return false;
+  }
+
+  if (dynamic_cast<const Operator::Contains*>(op) ||
+      dynamic_cast<const Operator::BeginsWith*>(op) ||
+      dynamic_cast<const Operator::EndsWith*>(op) || dynamic_cast<const Operator::Streq*>(op)) {
+    const std::string& lit = op->literalValue();
+    if (lit.empty()) {
+      return false;
+    }
+    out_min_len =
+        static_cast<uint16_t>(std::min<size_t>(lit.size(), std::numeric_limits<uint16_t>::max()));
+    addSelectiveLiteralMasks(lit, out_masks, out_mask_count);
+    return true;
+  }
+
+  if (dynamic_cast<const Operator::Pm*>(op) || dynamic_cast<const Operator::Within*>(op)) {
+    std::vector<std::string_view> tokens = Common::SplitTokens(op->literalValue());
+    size_t min_tok = std::numeric_limits<size_t>::max();
+    Common::ByteMask256 union_mask;
+    size_t non_empty = 0;
+    for (std::string_view tok : tokens) {
+      if (tok.empty()) {
+        continue;
+      }
+      ++non_empty;
+      min_tok = std::min(min_tok, tok.size());
+      Common::ByteMask256 best_byte;
+      int best_score = 1000000;
+      for (unsigned char c : tok) {
+        Common::ByteMask256 m;
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) {
+          uint8_t lo = Common::asciiToLower(c);
+          m.set(lo);
+          m.set(static_cast<uint8_t>(lo - ('a' - 'A')));
+        } else {
+          m.set(c);
+        }
+        int s = m.selectivityScore();
+        if (s < best_score) {
+          best_score = s;
+          best_byte = m;
+        }
+      }
+      union_mask.orWith(best_byte);
+    }
+    if (non_empty == 0) {
+      return false;
+    }
+    out_min_len =
+        static_cast<uint16_t>(std::min<size_t>(min_tok, std::numeric_limits<uint16_t>::max()));
+    const int pop = union_mask.popcount();
+    if (pop > 0 && pop < 254) {
+      out_masks[0] = union_mask;
+      out_mask_count = 1;
+    }
+    return out_min_len > 0 || out_mask_count > 0;
+  }
+
+  return false;
+}
+} // namespace
+
+void Engine::initPhaseGate(RulePhaseType phase) {
+  assert(phase >= 1 && phase <= PHASE_TOTAL);
+  auto& gate = phase_gates_[phase - 1];
+  gate.clear();
+
+  const auto& rules = parser_->rules()[phase - 1];
+  if (rules.empty()) {
+    return;
+  }
+
+  gate.rule_infos_.resize(rules.size());
+
+  auto internBailoutMask = [&](const Common::ByteMask256& m) -> int {
+    for (size_t i = 0; i < gate.bailout_masks_.size(); ++i) {
+      if (gate.bailout_masks_[i] == m) {
+        return static_cast<int>(i);
+      }
+    }
+    if (gate.bailout_masks_.size() >= 255) {
+      return -1;
+    }
+    gate.bailout_masks_.emplace_back(m);
+    return static_cast<int>(gate.bailout_masks_.size() - 1);
+  };
+
+  bool any_gated = false;
+  for (size_t i = 0; i < rules.size(); ++i) {
+    const Rule& rule = rules[i];
+    if (rule.operators().empty() || rule.variables().empty() || rule.hasUnmatchedChain()) {
+      continue;
+    }
+
+    uint32_t target_mask = 0;
+    bool all_vars_known = true;
+    for (const auto& var : rule.variables()) {
+      uint32_t vmask = 0;
+      if (!classifyGateVariable(*var, vmask)) {
+        all_vars_known = false;
+        break;
+      }
+      target_mask |= vmask;
+    }
+    if (!all_vars_known || target_mask == 0) {
+      continue;
+    }
+
+    auto& info = gate.rule_infos_[i];
+    info.target_mask_ = target_mask;
+
+    const bool can_empty_gate = (target_mask & ~PhaseRuleGate::kEmptyableBucketMask) == 0;
+    const bool eligible_for_bytemask =
+        !rule.multiMatch() && rule.unmatchedBranchActions().empty() && !rule.allMatch() &&
+        rule.operators().size() == 1 && !rule.operators()[0]->isNot() &&
+        !rule.operators()[0]->macro();
+
+    if (eligible_for_bytemask) {
+      uint8_t tf_flags = 0;
+      Common::ByteMask256 bailout_mask;
+      uint16_t min_len = 0;
+      Common::ByteMask256 req_masks[3];
+      uint8_t mask_count = 0;
+
+      if (analyzeTransformChain(rule.effectiveTransforms(), tf_flags, bailout_mask) &&
+          extractOperatorPrefilter(rule.operators()[0].get(), min_len, req_masks, mask_count) &&
+          gate.req_masks_.size() + mask_count <= std::numeric_limits<uint16_t>::max()) {
+        int bail_idx = 0;
+        if (tf_flags & PhaseRuleGate::kTfHasBailout) {
+          bail_idx = internBailoutMask(bailout_mask);
+        }
+        if (bail_idx >= 0) {
+          info.mode_ = static_cast<uint8_t>(PhaseRuleGate::RuleGateMode::ByteMask);
+          info.min_len_ = min_len;
+          info.mask_offset_ = static_cast<uint16_t>(gate.req_masks_.size());
+          info.mask_count_ = mask_count;
+          info.transform_flags_ = tf_flags;
+          info.bailout_idx_ = static_cast<uint8_t>(bail_idx);
+          for (uint8_t k = 0; k < mask_count; ++k) {
+            gate.req_masks_.emplace_back(req_masks[k]);
+          }
+          any_gated = true;
+          continue;
+        }
+      }
+    }
+
+    if (can_empty_gate) {
+      info.mode_ = static_cast<uint8_t>(PhaseRuleGate::RuleGateMode::EmptyOnly);
+      any_gated = true;
+    }
+  }
+
+  gate.enabled_ = any_gated;
 }
 } // namespace Wge

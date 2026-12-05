@@ -20,8 +20,10 @@
  */
 #include "transaction.h"
 
+#include <bit>
 #include <chrono>
 #include <format>
+#include <limits>
 
 #include "action/set_var.h"
 #include "common/assert.h"
@@ -41,6 +43,18 @@ constexpr int max_capture_size = 100;
 
 Transaction::Transaction(const Engine& engin, std::shared_ptr<Common::PropertyStore> property_store)
     : engine_(engin), property_store_(std::move(property_store)) {
+  if (!engine_.hasExtraTxNamespaces())
+    [[likely]] {
+      const size_t size = engine_.defaultTxVariableSize();
+      if (size > 0) {
+        default_tx_variables_.literal_size_ = size;
+        default_tx_literal_size_ = size;
+        default_tx_variables_.variables_.reserve(size + variable_key_with_macro_reserve);
+        default_tx_variables_.variables_.resize(size);
+      }
+      return;
+    }
+
   const auto& ns_sizes = engine_.getTxVariableIndexSize();
   if (ns_sizes.size() > 1)
     [[unlikely]] { tx_variables_.reserve(ns_sizes.size() - 1); }
@@ -708,6 +722,239 @@ void Transaction::initUniqueId() const {
   unique_id_ = std::format("{}.{}", timestamp, random);
 }
 
+void Transaction::clearRuleDirtyState() {
+  if (rule_dirty_flags_ & kDirtyCaptured) {
+    captured_.clear();
+  }
+  if (rule_dirty_flags_ & kDirtyMatchedVars) {
+    for (auto& vars : matched_variables_) {
+      vars.clear();
+    }
+  }
+  if (rule_dirty_flags_ & kDirtyMatchedOP) {
+    for (auto& trees : matched_optrees_) {
+      trees.clear();
+    }
+  }
+  if (rule_dirty_flags_ & kDirtyMatchedVP) {
+    for (auto& trees : matched_vptrees_) {
+      trees.clear();
+    }
+  }
+  if (rule_dirty_flags_ & kDirtyRefs) {
+    tx_references_.clear();
+  }
+  rule_dirty_flags_ = 0;
+}
+
+uint32_t Transaction::checkGateBucketsNonEmpty(uint32_t bucket_mask) const {
+  using Gate = Engine::PhaseRuleGate;
+  uint32_t non_empty = 0;
+  while (bucket_mask != 0) {
+    const uint8_t b = static_cast<uint8_t>(std::countr_zero(bucket_mask));
+    bucket_mask &= bucket_mask - 1;
+    const uint32_t bbit = 1U << b;
+
+    bool has_data = true;
+    switch (b) {
+    case Gate::kBucketArgsGet:
+    case Gate::kBucketArgsGetNames:
+      has_data = !request_line_info_.query_params_.getLinked().empty();
+      break;
+    case Gate::kBucketArgsPost:
+    case Gate::kBucketArgsPostNames:
+      if (!request_body_processor_.has_value()) {
+        has_data = !body_query_param_.getLinked().empty();
+      } else {
+        switch (*request_body_processor_) {
+        case BodyProcessorType::MultiPart:
+          has_data = !body_multi_part_.getNameValueLinked().empty();
+          break;
+        case BodyProcessorType::Json:
+          has_data = !body_json_.getKeyValuesLinked().empty();
+          break;
+        default:
+          has_data = !body_query_param_.getLinked().empty();
+          break;
+        }
+      }
+      break;
+    case Gate::kBucketRequestCookies:
+    case Gate::kBucketRequestCookiesNames:
+      has_data = !getCookiesList().empty();
+      break;
+    case Gate::kBucketRequestHeaders:
+    case Gate::kBucketRequestHeadersNames:
+      has_data = (!extractor_.request_header_traversal_ && extractor_.request_header_find_) ||
+                 !getRequestHeadersList().empty();
+      break;
+    case Gate::kBucketRequestBody:
+      has_data = !request_body_.empty();
+      break;
+    case Gate::kBucketXml:
+      has_data = !body_xml_.getTagValuesStr().empty() || !body_xml_.getTags().empty() ||
+                 !body_xml_.getAttributes().empty();
+      break;
+    case Gate::kBucketFiles:
+    case Gate::kBucketFilesNames:
+      has_data = !body_multi_part_.getNameFileNameLinked().empty();
+      break;
+    case Gate::kBucketResponseHeaders:
+    case Gate::kBucketResponseHeadersNames:
+      has_data = (!extractor_.response_header_traversal_ && extractor_.response_header_find_) ||
+                 !getResponseHeadersList().empty();
+      break;
+    case Gate::kBucketResponseBody:
+      has_data = !response_body_.empty();
+      break;
+    default:
+      has_data = true;
+      break;
+    }
+
+    if (has_data) {
+      non_empty |= bbit;
+    }
+  }
+  return non_empty;
+}
+
+void Transaction::computeGateBucketMask(uint8_t bucket, size_t& out_max_len,
+                                        Common::ByteMask256& out_mask) const {
+  using Gate = Engine::PhaseRuleGate;
+  out_max_len = 0;
+  out_mask = Common::ByteMask256{};
+
+  auto accumulate = [&](std::string_view sv) {
+    if (sv.size() > out_max_len) {
+      out_max_len = sv.size();
+    }
+    if (!sv.empty()) {
+      out_mask.orWith(getByteMask(sv));
+    }
+  };
+
+  switch (bucket) {
+  case Gate::kBucketArgsGet:
+  case Gate::kBucketArgsGetNames: {
+    const bool is_names = (bucket == Gate::kBucketArgsGetNames);
+    for (const auto& [k, v] : request_line_info_.query_params_.getLinked()) {
+      accumulate(is_names ? k : v);
+    }
+  } break;
+  case Gate::kBucketArgsPost:
+  case Gate::kBucketArgsPostNames: {
+    const bool is_names = (bucket == Gate::kBucketArgsPostNames);
+    const std::vector<std::pair<std::string_view, std::string_view>>* params =
+        &body_query_param_.getLinked();
+    if (request_body_processor_.has_value()) {
+      switch (*request_body_processor_) {
+      case BodyProcessorType::MultiPart:
+        params = &body_multi_part_.getNameValueLinked();
+        break;
+      case BodyProcessorType::Json:
+        params = &body_json_.getKeyValuesLinked();
+        break;
+      default:
+        break;
+      }
+    }
+    for (const auto& [k, v] : *params) {
+      accumulate(is_names ? k : v);
+    }
+  } break;
+  case Gate::kBucketRequestCookies:
+  case Gate::kBucketRequestCookiesNames: {
+    const bool is_names = (bucket == Gate::kBucketRequestCookiesNames);
+    for (const auto& [k, v] : getCookiesList()) {
+      accumulate(is_names ? k : v);
+    }
+  } break;
+  case Gate::kBucketRequestHeaders:
+  case Gate::kBucketRequestHeadersNames: {
+    if (!extractor_.request_header_traversal_ && extractor_.request_header_find_)
+      [[unlikely]] {
+        out_max_len = std::numeric_limits<size_t>::max();
+        out_mask.setAll();
+        return;
+      }
+    const bool is_names = (bucket == Gate::kBucketRequestHeadersNames);
+    for (const auto& [k, v] : getRequestHeadersList()) {
+      accumulate(is_names ? k : v);
+    }
+  } break;
+  case Gate::kBucketRequestFilename:
+    accumulate(request_line_info_.relative_uri_);
+    break;
+  case Gate::kBucketRequestBasename:
+    accumulate(request_line_info_.base_name_);
+    break;
+  case Gate::kBucketRequestUri:
+    accumulate(request_line_info_.uri_);
+    break;
+  case Gate::kBucketRequestUriRaw:
+    accumulate(request_line_info_.uri_raw_);
+    break;
+  case Gate::kBucketQueryString:
+    accumulate(request_line_info_.query_);
+    break;
+  case Gate::kBucketRequestLine:
+    accumulate(request_line_);
+    break;
+  case Gate::kBucketRequestMethod:
+    accumulate(request_line_info_.method_);
+    break;
+  case Gate::kBucketRequestProtocol:
+    accumulate(request_line_info_.protocol_);
+    break;
+  case Gate::kBucketRequestBody:
+    accumulate(request_body_);
+    break;
+  case Gate::kBucketXml: {
+    accumulate(body_xml_.getTagValuesStr());
+    for (const auto& elem : body_xml_.getTags()) {
+      accumulate(elem.second);
+    }
+    for (const auto& elem : body_xml_.getAttributes()) {
+      accumulate(elem.second);
+    }
+  } break;
+  case Gate::kBucketFiles:
+  case Gate::kBucketFilesNames: {
+    const bool is_names = (bucket == Gate::kBucketFilesNames);
+    for (const auto& [k, v] : body_multi_part_.getNameFileNameLinked()) {
+      accumulate(is_names ? k : v);
+    }
+  } break;
+  case Gate::kBucketResponseHeaders:
+  case Gate::kBucketResponseHeadersNames: {
+    if (!extractor_.response_header_traversal_ && extractor_.response_header_find_)
+      [[unlikely]] {
+        out_max_len = std::numeric_limits<size_t>::max();
+        out_mask.setAll();
+        return;
+      }
+    const bool is_names = (bucket == Gate::kBucketResponseHeadersNames);
+    for (const auto& [k, v] : getResponseHeadersList()) {
+      accumulate(is_names ? k : v);
+    }
+  } break;
+  case Gate::kBucketResponseBody:
+    accumulate(response_body_);
+    break;
+  case Gate::kBucketResponseStatus:
+    accumulate(response_line_info_.status_code_);
+    break;
+  case Gate::kBucketResponseProtocol:
+    accumulate(response_line_info_.protocol_);
+    break;
+  default:
+    out_max_len = std::numeric_limits<size_t>::max();
+    out_mask.setAll();
+    break;
+  }
+}
+
 inline bool Transaction::process(RulePhaseType phase) {
   if (engine_.config().rule_engine_option_ == EngineConfig::Option::Off)
     [[unlikely]] { return true; }
@@ -720,58 +967,164 @@ inline bool Transaction::process(RulePhaseType phase) {
     [[unlikely]] { return true; }
 
   // Get the rules in the given phase
-  auto& rules = engine_.rules(phase);
+  const auto& rules = engine_.rules(phase);
+  const size_t rule_count = rules.size();
   const Wge::Rule* default_action = engine_.defaultActions(phase);
 
-  // Traverse the rules and evaluate them
-  auto begin = rules.begin();
-  auto& rule_remove_flag = rule_remove_flags_[phase - 1];
-  for (auto iter = begin; iter != rules.end();) {
-    setCurrentEvaluateRule(&(*iter));
+  using Gate = Engine::PhaseRuleGate;
+  static constexpr Common::ByteMask256 kNonSpaceWsMask{
+      {(1ULL << '\t') | (1ULL << '\n') | (1ULL << '\v') | (1ULL << '\f') | (1ULL << '\r'), 0ULL,
+       (1ULL << (0xA0 - 128)), 0ULL}};
+  static constexpr Common::ByteMask256 kCmdLineSpaceMask{
+      {(1ULL << '\t') | (1ULL << '\n') | (1ULL << '\v') | (1ULL << '\f') | (1ULL << '\r') |
+           (1ULL << ',') | (1ULL << ';'),
+       0ULL, (1ULL << (0xA0 - 128)), 0ULL}};
 
+  const Gate& gate = engine_.phaseGate(phase);
+  const bool use_gate = gate.enabled_;
+  uint32_t empty_checked_buckets = 0;
+  uint32_t non_empty_buckets = 0;
+  uint32_t mask_computed_buckets = 0;
+  uint32_t saved_body_proc_gen = body_processor_gen_;
+  size_t bucket_max_len[Gate::kBucketCount];
+  Common::ByteMask256 bucket_raw_mask[Gate::kBucketCount];
+
+  // Traverse the rules and evaluate them
+  auto& rule_remove_flag = rule_remove_flags_[phase - 1];
+  for (size_t rule_idx = 0; rule_idx < rule_count;) {
     // Skip the rules that have been removed
-    assert(current_rule_->index() != -1);
-    if (!rule_remove_flag.empty() && rule_remove_flag[current_rule_->index()])
+    if (!rule_remove_flag.empty() && rule_remove_flag[rule_idx])
       [[unlikely]] {
-        ++iter;
+        ++rule_idx;
         continue;
       }
+
+    // Zero-startup-cost, sound empty-bucket + lazy ByteMask256 prefilter gating
+    if (use_gate) {
+      if (body_processor_gen_ != saved_body_proc_gen)
+        [[unlikely]] {
+          empty_checked_buckets &= ~Gate::kBodyProcessorDependentBuckets;
+          non_empty_buckets &= ~Gate::kBodyProcessorDependentBuckets;
+          mask_computed_buckets &= ~Gate::kBodyProcessorDependentBuckets;
+          saved_body_proc_gen = body_processor_gen_;
+        }
+
+      const auto& info = gate.rule_infos_[rule_idx];
+      const uint8_t mode = info.mode_;
+      if (mode != static_cast<uint8_t>(Gate::RuleGateMode::None)) {
+        const uint32_t unchecked = info.target_mask_ & ~empty_checked_buckets;
+        if (unchecked != 0)
+          [[unlikely]] {
+            non_empty_buckets |= checkGateBucketsNonEmpty(unchecked);
+            empty_checked_buckets |= unchecked;
+          }
+
+        uint32_t active_buckets = info.target_mask_ & non_empty_buckets;
+        bool might_match = (active_buckets != 0);
+
+        if (might_match && mode == static_cast<uint8_t>(Gate::RuleGateMode::ByteMask)) {
+          might_match = false;
+          const uint8_t tf = info.transform_flags_;
+          const Common::ByteMask256* bailout =
+              (tf & Gate::kTfHasBailout) ? &gate.bailout_masks_[info.bailout_idx_] : nullptr;
+          const Common::ByteMask256* req = gate.req_masks_.data() + info.mask_offset_;
+          const uint8_t req_count = info.mask_count_;
+          const size_t min_len = info.min_len_;
+
+          while (active_buckets != 0) {
+            const uint8_t b = static_cast<uint8_t>(std::countr_zero(active_buckets));
+            active_buckets &= active_buckets - 1;
+            const uint32_t bbit = 1U << b;
+
+            if ((mask_computed_buckets & bbit) == 0)
+              [[unlikely]] {
+                computeGateBucketMask(b, bucket_max_len[b], bucket_raw_mask[b]);
+                mask_computed_buckets |= bbit;
+              }
+
+            const Common::ByteMask256& raw_mask = bucket_raw_mask[b];
+            // Check bailout BEFORE min_len because t:utf8ToUnicode expands 2-4 byte UTF-8
+            // sequences into 6-byte "%uXXXX" strings (increasing length).
+            if (bailout && raw_mask.intersects(*bailout)) {
+              might_match = true;
+              break;
+            }
+
+            if (bucket_max_len[b] < min_len) {
+              continue;
+            }
+
+            bool bucket_ok = true;
+            if (tf == 0 || tf == Gate::kTfHasBailout) {
+              for (uint8_t k = 0; k < req_count; ++k) {
+                if (!req[k].intersects(raw_mask)) {
+                  bucket_ok = false;
+                  break;
+                }
+              }
+            } else {
+              Common::ByteMask256 eff_mask = raw_mask;
+              if ((tf & Gate::kTfAddSlashOnBackslash) && raw_mask.test('\\')) {
+                eff_mask.set('/');
+              }
+              if ((tf & Gate::kTfAddSpaceOnPlus) && raw_mask.test('+')) {
+                eff_mask.set(' ');
+              }
+              if ((tf & Gate::kTfAddSpaceOnNull) && raw_mask.test(0)) {
+                eff_mask.set(' ');
+              }
+              if ((tf & Gate::kTfAddSpaceOnWs) && raw_mask.intersects(kNonSpaceWsMask)) {
+                eff_mask.set(' ');
+              }
+              if ((tf & Gate::kTfAddSpaceOnCmdLine) && raw_mask.intersects(kCmdLineSpaceMask)) {
+                eff_mask.set(' ');
+              }
+              if ((tf & Gate::kTfAddSpaceOnComment) && eff_mask.test('/') && eff_mask.test('*')) {
+                eff_mask.set(' ');
+              }
+              if (tf & Gate::kTfFoldLower) {
+                eff_mask = eff_mask.foldAsciiUpperToLower();
+              }
+              for (uint8_t k = 0; k < req_count; ++k) {
+                if (!req[k].intersects(eff_mask)) {
+                  bucket_ok = false;
+                  break;
+                }
+              }
+            }
+
+            if (bucket_ok) {
+              might_match = true;
+              break;
+            }
+          }
+        }
+
+        if (!might_match)
+          [[likely]] {
+            if (rule_dirty_flags_ != 0)
+              [[unlikely]] { clearRuleDirtyState(); }
+            ++rule_idx;
+            continue;
+          }
+      }
+    }
+
+    setCurrentEvaluateRule(&rules[rule_idx]);
+    assert(current_rule_->index() == static_cast<RuleIndexType>(rule_idx));
 
     // Clean the current captured and matched, there are:
     // TX.[0-99], MATCHED_VAR_NAME, MATCHED_VAR, MATCHED_VARS_NAMES, MATCHED_VARS, MATCHED_OPTREE,
     // MATCHED_VPTREE, and tx_references_.
     if (rule_dirty_flags_ != 0)
-      [[unlikely]] {
-        if (rule_dirty_flags_ & kDirtyCaptured) {
-          captured_.clear();
-        }
-        if (rule_dirty_flags_ & kDirtyMatchedVars) {
-          for (auto& vars : matched_variables_) {
-            vars.clear();
-          }
-        }
-        if (rule_dirty_flags_ & kDirtyMatchedOP) {
-          for (auto& trees : matched_optrees_) {
-            trees.clear();
-          }
-        }
-        if (rule_dirty_flags_ & kDirtyMatchedVP) {
-          for (auto& trees : matched_vptrees_) {
-            trees.clear();
-          }
-        }
-        if (rule_dirty_flags_ & kDirtyRefs) {
-          tx_references_.clear();
-        }
-        rule_dirty_flags_ = 0;
-      }
+      [[unlikely]] { clearRuleDirtyState(); }
 
     // Evaluate the rule
     auto is_matched = current_rule_->evaluate(*this);
 
     if (!is_matched || current_rule_->operators().empty())
       [[likely]] {
-        ++iter;
+        ++rule_idx;
         continue;
       }
 
@@ -799,16 +1152,17 @@ inline bool Transaction::process(RulePhaseType phase) {
     int skip = current_rule_->skip();
     if (skip > 0)
       [[unlikely]] {
-        if (std::distance(iter, rules.end()) > skip + 1) {
-          iter += skip + 1;
+        const size_t step = static_cast<size_t>(skip) + 1;
+        if (rule_count - rule_idx > step) {
+          rule_idx += step;
         } else {
-          iter = rules.end();
+          rule_idx = rule_count;
         }
         continue;
       }
 
     // If skip and skipAfter are not set, then continue to the next rule
-    ++iter;
+    ++rule_idx;
   }
 
   return true;

@@ -20,6 +20,7 @@
  */
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <expected>
 #include <memory>
@@ -29,6 +30,7 @@
 
 #include "common/log.h"
 #include "common/property_store.h"
+#include "common/regex_prefilter.h"
 #include "persistent_storage/storage.h"
 #include "rule.h"
 #include "transaction.h"
@@ -170,8 +172,103 @@ public:
    */
   PersistentStorage::Storage& storage() const { return storage_; }
 
+  /**
+   * Zero-startup-cost, sound per-phase rule gate built during Engine::init().
+   * Combines O(1) empty-bucket fast skipping with lazy per-bucket ByteMask256 union gating using
+   * exact abstract interpretation of CRS transform chains (zero eager transforms, zero Hyperscan
+   * compile overhead). Read-only during transaction evaluation.
+   */
+  struct PhaseRuleGate {
+    enum TargetBucket : uint8_t {
+      kBucketArgsGet = 0,
+      kBucketArgsPost,
+      kBucketArgsGetNames,
+      kBucketArgsPostNames,
+      kBucketRequestCookies,
+      kBucketRequestCookiesNames,
+      kBucketRequestHeaders,
+      kBucketRequestHeadersNames,
+      kBucketRequestFilename,
+      kBucketRequestBasename,
+      kBucketRequestUri,
+      kBucketRequestUriRaw,
+      kBucketQueryString,
+      kBucketRequestLine,
+      kBucketRequestMethod,
+      kBucketRequestProtocol,
+      kBucketRequestBody,
+      kBucketXml,
+      kBucketFiles,
+      kBucketFilesNames,
+      kBucketResponseHeaders,
+      kBucketResponseHeadersNames,
+      kBucketResponseBody,
+      kBucketResponseStatus,
+      kBucketResponseProtocol,
+      kBucketCount
+    };
+
+    static constexpr uint32_t kEmptyableBucketMask =
+        (1U << kBucketArgsGet) | (1U << kBucketArgsPost) | (1U << kBucketArgsGetNames) |
+        (1U << kBucketArgsPostNames) | (1U << kBucketRequestCookies) |
+        (1U << kBucketRequestCookiesNames) | (1U << kBucketRequestHeaders) |
+        (1U << kBucketRequestHeadersNames) | (1U << kBucketRequestBody) | (1U << kBucketXml) |
+        (1U << kBucketFiles) | (1U << kBucketFilesNames) | (1U << kBucketResponseHeaders) |
+        (1U << kBucketResponseHeadersNames) | (1U << kBucketResponseBody);
+
+    static constexpr uint32_t kBodyProcessorDependentBuckets =
+        (1U << kBucketArgsPost) | (1U << kBucketArgsPostNames) | (1U << kBucketXml) |
+        (1U << kBucketFiles) | (1U << kBucketFilesNames);
+
+    static constexpr uint8_t kTfFoldLower = 1 << 0;
+    static constexpr uint8_t kTfAddSpaceOnPlus = 1 << 1;
+    static constexpr uint8_t kTfAddSpaceOnWs = 1 << 2;
+    static constexpr uint8_t kTfAddSpaceOnCmdLine = 1 << 3;
+    static constexpr uint8_t kTfAddSpaceOnComment = 1 << 4;
+    static constexpr uint8_t kTfAddSlashOnBackslash = 1 << 5;
+    static constexpr uint8_t kTfAddSpaceOnNull = 1 << 6;
+    static constexpr uint8_t kTfHasBailout = 1 << 7;
+
+    enum class RuleGateMode : uint8_t {
+      None = 0,
+      EmptyOnly = 1,
+      ByteMask = 2,
+    };
+
+    struct RuleGateInfo {
+      uint32_t target_mask_{0};
+      uint16_t min_len_{0};
+      uint16_t mask_offset_{0};
+      uint8_t mode_{0};
+      uint8_t mask_count_{0};
+      uint8_t transform_flags_{0};
+      uint8_t bailout_idx_{0};
+    };
+
+    bool enabled_{false};
+    std::vector<RuleGateInfo> rule_infos_;
+    std::vector<Common::ByteMask256> req_masks_;
+    std::vector<Common::ByteMask256> bailout_masks_;
+
+    void clear() {
+      enabled_ = false;
+      rule_infos_.clear();
+      req_masks_.clear();
+      bailout_masks_.clear();
+    }
+  };
+
+  const PhaseRuleGate& phaseGate(RulePhaseType phase) const {
+    assert(phase >= 1 && phase <= PHASE_TOTAL);
+    return phase_gates_[phase - 1];
+  }
+
+  size_t defaultTxVariableSize() const { return default_tx_var_size_; }
+  bool hasExtraTxNamespaces() const { return has_extra_tx_namespaces_; }
+
 private:
   void initRules();
+  void initPhaseGate(RulePhaseType phase);
 
 private:
   // Is the engine initialized
@@ -182,6 +279,11 @@ private:
 
   mutable PersistentStorage::Storage storage_;
 
+  std::atomic<bool> has_property_store_{false};
   std::atomic<std::shared_ptr<Common::PropertyStore>> property_store_;
+
+  size_t default_tx_var_size_{0};
+  bool has_extra_tx_namespaces_{false};
+  std::array<PhaseRuleGate, PHASE_TOTAL> phase_gates_;
 };
 } // namespace Wge

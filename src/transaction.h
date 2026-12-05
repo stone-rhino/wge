@@ -353,6 +353,7 @@ public:
     return *response_headers_list_;
   }
   std::vector<std::pair<size_t, size_t>>& getRxMatchScratch() { return rx_match_scratch_; }
+  Common::EvaluateResults& getRuleEvalScratch() { return rule_eval_scratch_; }
   const Common::ByteMask256& getByteMask(std::string_view subject) const {
     if (subject.empty())
       [[unlikely]] {
@@ -839,7 +840,10 @@ public:
 
   // Configuration options by ctl action
 public:
-  void setRequestBodyProcessor(BodyProcessorType type) { request_body_processor_ = type; }
+  void setRequestBodyProcessor(BodyProcessorType type) {
+    request_body_processor_ = type;
+    ++body_processor_gen_;
+  }
   BodyProcessorType getRequestBodyProcessor() const { return *request_body_processor_; }
   void setParseXmlIntoArgs(ParseXmlIntoArgsOption option) { parse_xml_into_args_ = option; }
   ParseXmlIntoArgsOption getParseXmlIntoArgs() const;
@@ -885,6 +889,10 @@ private:
   bool hasVariableSlow(const std::string& ns, size_t index) const;
   void initUniqueId() const;
   inline bool process(RulePhaseType phase);
+  void clearRuleDirtyState();
+  uint32_t checkGateBucketsNonEmpty(uint32_t bucket_mask) const;
+  void computeGateBucketMask(uint8_t bucket, size_t& out_max_len,
+                             Common::ByteMask256& out_mask) const;
   inline std::optional<size_t> getLocalVariableIndex(const std::string& ns,
                                                      const std::string& key) const;
   inline size_t getOrCreateLocalVariableIndex(const std::string& ns, const std::string& key);
@@ -913,6 +921,7 @@ private:
   mutable std::optional<HeaderList> request_headers_list_;
   mutable std::optional<HeaderList> response_headers_list_;
   std::vector<std::pair<size_t, size_t>> rx_match_scratch_;
+  Common::EvaluateResults rule_eval_scratch_;
 
   static constexpr size_t kByteMaskCacheBits = 6;
   static constexpr size_t kByteMaskCacheSize = 1ULL << kByteMaskCacheBits;
@@ -947,7 +956,7 @@ private:
   };
 
   struct TxVariables {
-    std::vector<Common::Variant> variables_;
+    absl::InlinedVector<Common::Variant, 192> variables_;
     size_t literal_size_{0};
     boost::unordered_flat_map<std::string, size_t, TransparentStringHash, TransparentStringEqual>
         local_index_;
@@ -1002,6 +1011,7 @@ private:
   std::optional<AuditLogConfig::AuditLogPart> audit_log_part_;
   std::optional<EngineConfig::Option> request_body_access_;
   std::optional<BodyProcessorType> request_body_processor_;
+  uint32_t body_processor_gen_{0};
   std::optional<ParseXmlIntoArgsOption> parse_xml_into_args_;
   std::optional<EngineConfig::Option> rule_engine_;
 
