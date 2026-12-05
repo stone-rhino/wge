@@ -101,8 +101,7 @@ public:
               scanner = macro_scanner.get();
             }
 
-          // Fast path when capture is disabled: run zero-allocation boolean match first.
-          // Only extract the match span on the rare positive match to preserve TX:0/matched info.
+          // Fast path when capture is disabled: run single-pass zero-allocation boolean match.
           if (!obj->capture_)
             [[likely]] {
               bool matched = std::visit(
@@ -116,11 +115,8 @@ public:
                     return arg->match(left_operand);
                   },
                   *scanner);
-              if (!matched)
-                [[likely]] {
-                  results.emplace_back(false);
-                  return;
-                }
+              results.emplace_back(matched);
+              return;
             }
 
           std::vector<std::pair<size_t, size_t>> result;

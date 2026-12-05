@@ -49,7 +49,7 @@ void Scanner::blockScan(std::string_view data, ScanMode mode, Scratch::MatchCall
     [[unlikely]] { return; }
 
   // Ensure worker scratch reflects any newly compiled databases
-  if (worker_scratch_->blockVersion() != HsDataBase::mainScratch().blockVersion())
+  if (worker_scratch_->localBlockVersion() != HsDataBase::mainScratch().blockVersion())
     [[unlikely]] { worker_scratch_->syncBlockFrom(HsDataBase::mainScratch()); }
 
   // Overwrite the match callback and user data
@@ -118,7 +118,7 @@ void Scanner::streamScanStart() const {
   if (!hs_db_ || !hs_db_->streamNative())
     [[unlikely]] { return; }
 
-  if (worker_scratch_->streamVersion() != HsDataBase::mainScratch().streamVersion())
+  if (worker_scratch_->localStreamVersion() != HsDataBase::mainScratch().streamVersion())
     [[unlikely]] { worker_scratch_->syncStreamFrom(HsDataBase::mainScratch()); }
 
   ::hs_open_stream(hs_db_->streamNative(), 0, &worker_scratch_->stream_id_);

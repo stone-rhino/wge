@@ -43,6 +43,6 @@ struct EvaluateElement {
   }
 };
 
-using EvaluateResults = absl::InlinedVector<EvaluateElement, 1>;
+using EvaluateResults = absl::InlinedVector<EvaluateElement, 8>;
 } // namespace Common
 } // namespace Wge

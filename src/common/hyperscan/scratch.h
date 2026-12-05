@@ -91,6 +91,8 @@ public:
 
   uint64_t blockVersion() const { return block_version_.load(std::memory_order_acquire); }
   uint64_t streamVersion() const { return stream_version_.load(std::memory_order_acquire); }
+  uint64_t localBlockVersion() const { return block_version_.load(std::memory_order_relaxed); }
+  uint64_t localStreamVersion() const { return stream_version_.load(std::memory_order_relaxed); }
 
   /**
    * Re-clone block scratch space from the main scratch when new databases have been compiled.

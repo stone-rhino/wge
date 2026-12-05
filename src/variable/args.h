@@ -112,6 +112,7 @@ protected:
     auto& body_query_params = getBodyQueryParams(t);
     auto main_name = mainName();
 
+    result.reserve(result.size() + line_query_params.size() + body_query_params.size());
     for (auto& elem : line_query_params) {
       if (!hasExceptVariable(t, main_name, elem.first))
         [[likely]] { addResultItem(result, elem.first, elem.second); }

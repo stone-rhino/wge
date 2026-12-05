@@ -318,7 +318,20 @@ public:
    * @param index the index of the variable.
    * @param value the value of the variable.
    */
-  void setVariable(const std::string& ns, size_t index, const Common::Variant& value);
+  void setVariable(const std::string& ns, size_t index, const Common::Variant& value) {
+    if (ns.empty())
+      [[likely]] {
+        auto& variables = default_tx_variables_.variables_;
+        assert(index < variables.size());
+        if (index < variables.size())
+          [[likely]] {
+            assert(!IS_EMPTY_VARIANT(value));
+            variables[index] = value;
+          }
+        return;
+      }
+    setVariableSlow(ns, index, value);
+  }
 
   /**
    * Create or update a variable in the transient transaction collection.
@@ -342,7 +355,20 @@ public:
    * @param ns the variable namespace.
    * @param index the index of the variable.
    */
-  void removeVariable(const std::string& ns, size_t index);
+  void removeVariable(const std::string& ns, size_t index) {
+    if (ns.empty())
+      [[likely]] {
+        auto& variables = default_tx_variables_.variables_;
+        assert(index < variables.size());
+        if (index < variables.size())
+          [[likely]] {
+            assert(!IS_EMPTY_VARIANT(variables[index]));
+            variables[index] = EMPTY_VARIANT;
+          }
+        return;
+      }
+    removeVariableSlow(ns, index);
+  }
 
   /**
    * Remove a variable from the transient transaction collection
@@ -365,7 +391,24 @@ public:
    * @param index the index of the variable.
    * @param value the int64_t value to increase.
    */
-  void increaseVariable(const std::string& ns, size_t index, int64_t value = 1);
+  void increaseVariable(const std::string& ns, size_t index, int64_t value = 1) {
+    if (ns.empty())
+      [[likely]] {
+        auto& variables = default_tx_variables_.variables_;
+        assert(index < variables.size());
+        if (index < variables.size())
+          [[likely]] {
+            auto& variant = variables[index];
+            if (IS_INT_VARIANT(variant))
+              [[likely]] { variant = std::get<int64_t>(variant) + value; }
+            else if (IS_EMPTY_VARIANT(variant)) {
+              variant = value;
+            }
+          }
+        return;
+      }
+    increaseVariableSlow(ns, index, value);
+  }
 
   /**
    * Increase the value of a variable in the transient transaction collection
@@ -387,7 +430,17 @@ public:
    * @param index the index of the variable.
    * @return the value of the variable. if the variable does not exist, return an empty variant.
    */
-  const Common::Variant& getVariable(const std::string& ns, size_t index) const;
+  const Common::Variant& getVariable(const std::string& ns, size_t index) const {
+    if (ns.empty())
+      [[likely]] {
+        const auto& variables = default_tx_variables_.variables_;
+        assert(index < variables.size());
+        if (index < variables.size())
+          [[likely]] { return variables[index]; }
+        return EMPTY_VARIANT;
+      }
+    return getVariableSlow(ns, index);
+  }
 
   /**
    * Get the value of a variable in the transient transaction collection
@@ -426,7 +479,15 @@ public:
    * @param index the index of the variable.
    * @return true if the variable exists, false otherwise.
    */
-  bool hasVariable(const std::string& ns, size_t index) const;
+  bool hasVariable(const std::string& ns, size_t index) const {
+    if (ns.empty())
+      [[likely]] {
+        const auto& variables = default_tx_variables_.variables_;
+        assert(index < variables.size());
+        return index < variables.size() && !IS_EMPTY_VARIANT(variables[index]);
+      }
+    return hasVariableSlow(ns, index);
+  }
 
   /**
    * Check if the variable exists in the transient transaction collection
@@ -661,6 +722,7 @@ public:
    * @param full_name the variable that specify by full name will be checked.
    * @return true if the rule's target is removed, false otherwise.
    */
+  bool hasRuleTargetRemoved() const { return has_rule_remove_targets_; }
   bool isRuleTargetRemoved(const Rule* rule, Variable::FullName full_name) const;
 
   /**
@@ -723,6 +785,11 @@ public:
   }
 
 private:
+  void setVariableSlow(const std::string& ns, size_t index, const Common::Variant& value);
+  void removeVariableSlow(const std::string& ns, size_t index);
+  void increaseVariableSlow(const std::string& ns, size_t index, int64_t value);
+  const Common::Variant& getVariableSlow(const std::string& ns, size_t index) const;
+  bool hasVariableSlow(const std::string& ns, size_t index) const;
   void initUniqueId() const;
   inline bool process(RulePhaseType phase);
   inline std::optional<size_t> getLocalVariableIndex(const std::string& ns,
@@ -758,6 +825,8 @@ private:
     std::unordered_map<std::string, size_t> local_index_;
     std::unordered_map<size_t, std::string> local_index_reverse_;
   };
+  TxVariables default_tx_variables_;
+  size_t default_tx_literal_size_{0};
   std::unordered_map<std::string /*namespace*/, TxVariables> tx_variables_;
 
   std::vector<std::string_view> captured_;
@@ -786,6 +855,7 @@ private:
   std::array<std::vector<bool>, PHASE_TOTAL> rule_remove_flags_;
   std::array<std::vector<boost::unordered_flat_set<Variable::FullName>>, PHASE_TOTAL>
       rule_remove_targets_;
+  bool has_rule_remove_targets_{false};
 
   TransformCache transform_cache_;
   std::bitset<PHASE_TOTAL> allow_phases_;

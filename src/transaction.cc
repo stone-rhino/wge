@@ -42,9 +42,13 @@ constexpr int max_capture_size = 100;
 Transaction::Transaction(const Engine& engin, std::shared_ptr<Common::PropertyStore> property_store)
     : engine_(engin), property_store_(std::move(property_store)) {
   const auto& ns_sizes = engine_.getTxVariableIndexSize();
-  tx_variables_.reserve(ns_sizes.size());
+  if (ns_sizes.size() > 1)
+    [[unlikely]] { tx_variables_.reserve(ns_sizes.size() - 1); }
   for (auto& [ns, size] : ns_sizes) {
-    auto& tx_var_info = tx_variables_[ns];
+    TxVariables& tx_var_info = ns.empty() ? default_tx_variables_ : tx_variables_[ns];
+    if (ns.empty()) {
+      default_tx_literal_size_ = size;
+    }
     tx_var_info.variables_.reserve(size + variable_key_with_macro_reserve);
     tx_var_info.variables_.resize(size);
   }
@@ -280,7 +284,8 @@ bool Transaction::processResponseBody(std::string_view body, LogCallback log_cal
   return result;
 }
 
-void Transaction::setVariable(const std::string& ns, size_t index, const Common::Variant& value) {
+void Transaction::setVariableSlow(const std::string& ns, size_t index,
+                                  const Common::Variant& value) {
   auto iter_ns = tx_variables_.find(ns);
   if (iter_ns != tx_variables_.end()) {
     auto& variables = iter_ns->second.variables_;
@@ -303,7 +308,7 @@ void Transaction::setVariable(const std::string& ns, std::string&& name,
   }
 }
 
-void Transaction::removeVariable(const std::string& ns, size_t index) {
+void Transaction::removeVariableSlow(const std::string& ns, size_t index) {
   auto iter_ns = tx_variables_.find(ns);
   if (iter_ns != tx_variables_.end()) {
     auto& variables = iter_ns->second.variables_;
@@ -327,7 +332,7 @@ void Transaction::removeVariable(const std::string& ns, const std::string& name)
   }
 }
 
-void Transaction::increaseVariable(const std::string& ns, size_t index, int64_t value) {
+void Transaction::increaseVariableSlow(const std::string& ns, size_t index, int64_t value) {
   auto iter_ns = tx_variables_.find(ns);
   if (iter_ns != tx_variables_.end()) {
     auto& variables = iter_ns->second.variables_;
@@ -353,7 +358,7 @@ void Transaction::increaseVariable(const std::string& ns, const std::string& nam
   }
 }
 
-const Common::Variant& Transaction::getVariable(const std::string& ns, size_t index) const {
+const Common::Variant& Transaction::getVariableSlow(const std::string& ns, size_t index) const {
   auto iter_ns = tx_variables_.find(ns);
   if (iter_ns != tx_variables_.end()) {
     auto& variables = iter_ns->second.variables_;
@@ -384,17 +389,26 @@ const Common::Variant& Transaction::getVariable(const std::string& ns,
 std::vector<std::pair<std::string_view, const Common::Variant*>>
 Transaction::getVariables(const std::string& ns) const {
   std::vector<std::pair<std::string_view, const Common::Variant*>> results;
-  auto iter_ns = tx_variables_.find(ns);
-  if (iter_ns == tx_variables_.end())
-    [[unlikely]] { return results; }
-
+  const TxVariables* tx_vars = nullptr;
   size_t literal_key_size = 0;
-  auto iter_size = engine_.getTxVariableIndexSize().find(ns);
-  if (iter_size != engine_.getTxVariableIndexSize().end()) {
-    literal_key_size = iter_size->second;
+
+  if (ns.empty())
+    [[likely]] {
+      tx_vars = &default_tx_variables_;
+      literal_key_size = default_tx_literal_size_;
+    }
+  else {
+    auto iter_ns = tx_variables_.find(ns);
+    if (iter_ns == tx_variables_.end())
+      [[unlikely]] { return results; }
+    tx_vars = &iter_ns->second;
+    auto iter_size = engine_.getTxVariableIndexSize().find(ns);
+    if (iter_size != engine_.getTxVariableIndexSize().end()) {
+      literal_key_size = iter_size->second;
+    }
   }
 
-  const auto& variables = iter_ns->second.variables_;
+  const auto& variables = tx_vars->variables_;
   results.reserve(variables.size());
   for (size_t i = 0; i < variables.size(); ++i) {
     const auto& variable = variables[i];
@@ -402,8 +416,8 @@ Transaction::getVariables(const std::string& ns) const {
       if (i < literal_key_size) {
         results.emplace_back(engine_.getTxVariableIndexReverse(ns, i), &variable);
       } else {
-        auto iter = iter_ns->second.local_index_reverse_.find(i);
-        if (iter != iter_ns->second.local_index_reverse_.end()) {
+        auto iter = tx_vars->local_index_reverse_.find(i);
+        if (iter != tx_vars->local_index_reverse_.end()) {
           results.emplace_back(iter->second, &variable);
         }
       }
@@ -414,9 +428,18 @@ Transaction::getVariables(const std::string& ns) const {
 
 int64_t Transaction::getVariablesCount(const std::string& ns) const {
   int64_t count = 0;
-  auto iter_ns = tx_variables_.find(ns);
-  if (iter_ns != tx_variables_.end()) {
-    for (auto& variable : iter_ns->second.variables_) {
+  const TxVariables* tx_vars = nullptr;
+  if (ns.empty())
+    [[likely]] { tx_vars = &default_tx_variables_; }
+  else {
+    auto iter_ns = tx_variables_.find(ns);
+    if (iter_ns != tx_variables_.end()) {
+      tx_vars = &iter_ns->second;
+    }
+  }
+
+  if (tx_vars) {
+    for (auto& variable : tx_vars->variables_) {
       if (!IS_EMPTY_VARIANT(variable)) {
         ++count;
       }
@@ -425,7 +448,7 @@ int64_t Transaction::getVariablesCount(const std::string& ns) const {
   return count;
 }
 
-bool Transaction::hasVariable(const std::string& ns, size_t index) const {
+bool Transaction::hasVariableSlow(const std::string& ns, size_t index) const {
   auto iter_ns = tx_variables_.find(ns);
   if (iter_ns == tx_variables_.end())
     [[unlikely]] { return false; }
@@ -559,12 +582,16 @@ void Transaction::removeRuleTarget(
       for (auto& variable : variables) {
         assert(rule->index() != -1);
         rule_remove_targets[rule->index()].insert(variable->fullName());
+        has_rule_remove_targets_ = true;
       }
     }
   }
 }
 
 bool Transaction::isRuleTargetRemoved(const Rule* rule, Variable::FullName full_name) const {
+  if (!has_rule_remove_targets_)
+    [[likely]] { return false; }
+
   auto& rule_remove_targets = rule_remove_targets_[rule->phase() - 1];
   if (rule_remove_targets.empty())
     [[unlikely]] { return false; }
@@ -800,8 +827,17 @@ inline bool Transaction::process(RulePhaseType phase) {
 
 inline std::optional<size_t> Transaction::getLocalVariableIndex(const std::string& ns,
                                                                 const std::string& key) const {
-  auto iter_ns = tx_variables_.find(ns);
-  if (iter_ns == tx_variables_.end() || iter_ns->second.local_index_.empty())
+  const TxVariables* tx_vars = nullptr;
+  if (ns.empty())
+    [[likely]] { tx_vars = &default_tx_variables_; }
+  else {
+    auto iter_ns = tx_variables_.find(ns);
+    if (iter_ns == tx_variables_.end())
+      [[unlikely]] { return std::nullopt; }
+    tx_vars = &iter_ns->second;
+  }
+
+  if (tx_vars->local_index_.empty())
     [[unlikely]] { return std::nullopt; }
 
   // The key is case insensitive
@@ -811,8 +847,8 @@ inline std::optional<size_t> Transaction::getLocalVariableIndex(const std::strin
     less_case_key.push_back(static_cast<char>(Common::asciiToLower(static_cast<unsigned char>(c))));
   }
 
-  auto iter = iter_ns->second.local_index_.find(less_case_key);
-  if (iter == iter_ns->second.local_index_.end())
+  auto iter = tx_vars->local_index_.find(less_case_key);
+  if (iter == tx_vars->local_index_.end())
     [[unlikely]] { return std::nullopt; }
 
   return iter->second;
@@ -827,22 +863,28 @@ inline size_t Transaction::getOrCreateLocalVariableIndex(const std::string& ns,
     less_case_key.push_back(static_cast<char>(Common::asciiToLower(static_cast<unsigned char>(c))));
   }
 
-  auto iter_ns = tx_variables_.find(ns);
-  if (iter_ns == tx_variables_.end())
-    [[unlikely]] {
-      auto inserted_iter = tx_variables_.emplace(ns, TxVariables{}).first;
-      inserted_iter->second.local_index_.insert({less_case_key, 0});
-      inserted_iter->second.local_index_reverse_.insert({0, less_case_key});
-      inserted_iter->second.variables_.emplace_back();
-      return 0;
-    }
+  TxVariables* tx_vars = nullptr;
+  if (ns.empty())
+    [[likely]] { tx_vars = &default_tx_variables_; }
+  else {
+    auto iter_ns = tx_variables_.find(ns);
+    if (iter_ns == tx_variables_.end())
+      [[unlikely]] {
+        auto inserted_iter = tx_variables_.emplace(ns, TxVariables{}).first;
+        inserted_iter->second.local_index_.insert({less_case_key, 0});
+        inserted_iter->second.local_index_reverse_.insert({0, less_case_key});
+        inserted_iter->second.variables_.emplace_back();
+        return 0;
+      }
+    tx_vars = &iter_ns->second;
+  }
 
-  auto iter = iter_ns->second.local_index_.find(less_case_key);
-  if (iter == iter_ns->second.local_index_.end())
+  auto iter = tx_vars->local_index_.find(less_case_key);
+  if (iter == tx_vars->local_index_.end())
     [[unlikely]] {
-      auto& variables = iter_ns->second.variables_;
-      iter_ns->second.local_index_.insert({less_case_key, variables.size()});
-      iter_ns->second.local_index_reverse_.insert({variables.size(), less_case_key});
+      auto& variables = tx_vars->variables_;
+      tx_vars->local_index_.insert({less_case_key, variables.size()});
+      tx_vars->local_index_reverse_.insert({variables.size(), less_case_key});
       variables.emplace_back();
       return variables.size() - 1;
     }

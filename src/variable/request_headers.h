@@ -89,6 +89,7 @@ protected:
 
   void evaluateCollection(Transaction& t, Common::EvaluateResults& result) const override {
     auto main_name = mainName();
+    result.reserve(result.size() + t.httpExtractor().request_header_count_);
     t.httpExtractor().request_header_traversal_([&](std::string_view key, std::string_view value) {
       if (!hasExceptVariable(t, main_name, key))
         [[likely]] { addResultItem(result, key, value); }

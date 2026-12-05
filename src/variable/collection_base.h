@@ -158,16 +158,19 @@ public:
       }
 
     // Check if the variable is removed by the ctl action
-    const Rule* rule = t.getCurrentEvaluateRule();
-    // Only top-level rules can remove variables by ctl action
-    if (rule && rule->chainIndex() == -1) {
-      Variable::FullName full_name{variable_main_name, variable_sub_name};
-      if (t.isRuleTargetRemoved(rule, full_name)) {
-        WGE_LOG_TRACE("variable {}:{} is removed by ctl action", variable_main_name,
-                      variable_sub_name);
-        return true;
+    if (t.hasRuleTargetRemoved())
+      [[unlikely]] {
+        const Rule* rule = t.getCurrentEvaluateRule();
+        // Only top-level rules can remove variables by ctl action
+        if (rule && rule->chainIndex() == -1) {
+          Variable::FullName full_name{variable_main_name, variable_sub_name};
+          if (t.isRuleTargetRemoved(rule, full_name)) {
+            WGE_LOG_TRACE("variable {}:{} is removed by ctl action", variable_main_name,
+                          variable_sub_name);
+            return true;
+          }
+        }
       }
-    }
 
     return false;
   }
