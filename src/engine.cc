@@ -30,8 +30,11 @@
 #include "common/string.h"
 #include "operator/begins_with.h"
 #include "operator/contains.h"
+#include "operator/detect_sqli.h"
+#include "operator/detect_xss.h"
 #include "operator/ends_with.h"
 #include "operator/pm.h"
+#include "operator/pm_from_file.h"
 #include "operator/rx.h"
 #include "operator/streq.h"
 #include "operator/within.h"
@@ -308,6 +311,8 @@ bool classifyGateVariable(const Variable::VariableBase& var, uint32_t& out_mask)
     out_mask = (1U << Gate::kBucketFiles);
   } else if (name == "FILES_NAMES") {
     out_mask = (1U << Gate::kBucketFilesNames);
+  } else if (name == "MULTIPART_PART_HEADERS") {
+    out_mask = (1U << Gate::kBucketMultipartPartHeaders);
   } else if (name == "RESPONSE_HEADERS" || name == "RESPONSE_CONTENT_TYPE") {
     out_mask = (1U << Gate::kBucketResponseHeaders);
   } else if (name == "RESPONSE_HEADERS_NAMES") {
@@ -492,7 +497,64 @@ bool extractOperatorPrefilter(const Operator::OperatorBase* op, uint16_t& out_mi
     return out_min_len > 0 || out_mask_count > 0;
   }
 
+  if (const auto* pmf = dynamic_cast<const Operator::PmFromFile*>(op)) {
+    out_min_len = static_cast<uint16_t>(
+        std::min<size_t>(pmf->minLen(), std::numeric_limits<uint16_t>::max()));
+    if (pmf->hasReqMask()) {
+      out_masks[0] = pmf->reqMask();
+      out_mask_count = 1;
+    }
+    return out_min_len > 0 || out_mask_count > 0;
+  }
+
+  if (dynamic_cast<const Operator::DetectXSS*>(op)) {
+    // Proven necessary condition from libinjection_xss.c + libinjection_html5.c:
+    // input must have length >= 2 and contain '<' or '='.
+    out_min_len = 2;
+    out_masks[0] = Common::ByteMask256{{(1ULL << '<') | (1ULL << '='), 0ULL, 0ULL, 0ULL}};
+    out_mask_count = 1;
+    return true;
+  }
+
+  if (dynamic_cast<const Operator::DetectSqli*>(op)) {
+    // Proven necessary condition from libinjection_sqli.c + libinjection_sqli_data.h:
+    // input must have length >= 2 and cannot consist solely of [A-Za-z_].
+    out_min_len = 2;
+    constexpr uint64_t kAlphaUnder1 = 0x07FFFFFE87FFFFFEULL; // 'A'-'Z', '_', 'a'-'z'
+    out_masks[0] = Common::ByteMask256{{~0ULL, ~kAlphaUnder1, ~0ULL, ~0ULL}};
+    out_mask_count = 1;
+    return true;
+  }
+
   return false;
+}
+
+bool extractSingleLiteralHeaderTarget(const Variable::VariableBase& var, std::string& out_lower,
+                                      bool& out_is_resp) {
+  if (var.isCounter() || var.isNot()) {
+    return false;
+  }
+  const std::string_view name = var.mainName();
+  if (name == "RESPONSE_CONTENT_TYPE") {
+    out_lower = "content-type";
+    out_is_resp = true;
+    return true;
+  }
+  if (name != "REQUEST_HEADERS" && name != "RESPONSE_HEADERS") {
+    return false;
+  }
+  const auto* col = dynamic_cast<const Variable::CollectionBase*>(&var);
+  if (!col || col->subName().empty() ||
+      col->subNameType() != Variable::CollectionBase::SubNameType::Literal) {
+    return false;
+  }
+  out_is_resp = (name == "RESPONSE_HEADERS");
+  out_lower.clear();
+  out_lower.reserve(col->subName().size());
+  for (unsigned char c : col->subName()) {
+    out_lower.push_back(static_cast<char>(Common::asciiToLower(c)));
+  }
+  return true;
 }
 } // namespace
 
@@ -521,6 +583,28 @@ void Engine::initPhaseGate(RulePhaseType phase) {
     return static_cast<int>(gate.bailout_masks_.size() - 1);
   };
 
+  auto internSingleHeader = [&](const std::string& lower_name, bool is_resp) -> int8_t {
+    auto& names = is_resp ? gate.single_resp_headers_ : gate.single_req_headers_;
+    auto& table = is_resp ? gate.resp_hdr_hash_ : gate.req_hdr_hash_;
+    for (size_t i = 0; i < names.size(); ++i) {
+      if (names[i] == lower_name) {
+        return static_cast<int8_t>(i);
+      }
+    }
+    if (names.size() >= PhaseRuleGate::kMaxSingleHeaders) {
+      return -1;
+    }
+    const int8_t idx = static_cast<int8_t>(names.size());
+    names.emplace_back(lower_name);
+    size_t slot =
+        PhaseRuleGate::hashHeaderNameLower(lower_name) & (PhaseRuleGate::kSingleHeaderHashSize - 1);
+    while (table[slot] >= 0) {
+      slot = (slot + 1) & (PhaseRuleGate::kSingleHeaderHashSize - 1);
+    }
+    table[slot] = idx;
+    return idx;
+  };
+
   bool any_gated = false;
   for (size_t i = 0; i < rules.size(); ++i) {
     const Rule& rule = rules[i];
@@ -544,6 +628,21 @@ void Engine::initPhaseGate(RulePhaseType phase) {
 
     auto& info = gate.rule_infos_[i];
     info.target_mask_ = target_mask;
+
+    // Detect hot single-header literal targets (e.g. REQUEST_HEADERS:User-Agent / Content-Type /
+    // Host / Referer / Accept / Authorization / RESPONSE_CONTENT_TYPE) for exact per-header
+    // presence and ByteMask gating.
+    if (rule.variables().size() == 1) {
+      std::string lower_hdr;
+      bool is_resp_hdr = false;
+      if (extractSingleLiteralHeaderTarget(*rule.variables()[0], lower_hdr, is_resp_hdr)) {
+        const int8_t hdr_idx = internSingleHeader(lower_hdr, is_resp_hdr);
+        if (hdr_idx >= 0) {
+          info.single_header_idx_ = hdr_idx;
+          info.is_resp_header_ = is_resp_hdr ? 1 : 0;
+        }
+      }
+    }
 
     const bool can_empty_gate = (target_mask & ~PhaseRuleGate::kEmptyableBucketMask) == 0;
     const bool eligible_for_bytemask =

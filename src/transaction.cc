@@ -35,10 +35,6 @@
 #include "variable/variables_include.h"
 
 namespace Wge {
-// To avoid the dynamic memory allocation, we allocate the memory for the variable vector in
-// advance. We assume that the count of variable that the key of varabile contains macro is less
-// than variable_key_with_macro_size.
-constexpr size_t variable_key_with_macro_reserve = 16;
 constexpr int max_capture_size = 100;
 
 Transaction::Transaction(const Engine& engin, std::shared_ptr<Common::PropertyStore> property_store)
@@ -48,10 +44,8 @@ Transaction::Transaction(const Engine& engin, std::shared_ptr<Common::PropertySt
     [[likely]] {
       const size_t size = engine_.defaultTxVariableSize();
       if (size > 0) {
-        default_tx_variables_.literal_size_ = size;
+        default_tx_variables_.initLiteralSize(size);
         default_tx_literal_size_ = size;
-        default_tx_variables_.variables_.reserve(size + variable_key_with_macro_reserve);
-        default_tx_variables_.variables_.resize(size);
       }
       return;
     }
@@ -61,16 +55,125 @@ Transaction::Transaction(const Engine& engin, std::shared_ptr<Common::PropertySt
     [[unlikely]] { tx_variables_.reserve(ns_sizes.size() - 1); }
   for (auto& [ns, size] : ns_sizes) {
     TxVariables& tx_var_info = ns.empty() ? default_tx_variables_ : tx_variables_[ns];
-    tx_var_info.literal_size_ = size;
+    tx_var_info.initLiteralSize(size);
     if (ns.empty()) {
       default_tx_literal_size_ = size;
     }
-    tx_var_info.variables_.reserve(size + variable_key_with_macro_reserve);
-    tx_var_info.variables_.resize(size);
   }
 }
 
 Transaction::~Transaction() = default;
+
+void Transaction::reset() {
+  // Flush evaluation budget metrics for the finished request and start a clean budget.
+  evaluation_budget_ =
+      Common::EvaluationBudget(engine_.evaluationBudget(), &engine_.evaluationBudgetMetrics());
+
+  // Reset HTTP extractor, connection, request/response lines, and bodies.
+  extractor_ = HttpExtractor{};
+  connection_info_ = ConnectionInfo{};
+  request_line_ = {};
+  if (!request_line_info_.query_params_.getLinked().empty()) {
+    request_line_info_ = RequestLineInfo{};
+  } else {
+    request_line_info_.method_ = {};
+    request_line_info_.uri_raw_ = {};
+    request_line_info_.uri_ = {};
+    request_line_info_.relative_uri_ = {};
+    request_line_info_.query_ = {};
+    request_line_info_.protocol_ = {};
+    request_line_info_.version_ = {};
+    request_line_info_.base_name_ = {};
+  }
+  response_line_info_ = ResponseLineInfo{};
+  request_body_ = {};
+  response_body_ = {};
+
+  body_query_param_.reset();
+  body_multi_part_.reset();
+  body_xml_.reset();
+  body_json_.reset();
+  if (!req_body_error_msg_.empty())
+    [[unlikely]] { req_body_error_msg_.clear(); }
+
+  cookies_.reset();
+  cookies_list_.reset();
+  request_headers_list_.reset();
+  response_headers_list_.reset();
+
+  if (!rx_match_scratch_.empty()) {
+    rx_match_scratch_.clear();
+  }
+  if (!rule_eval_scratch_.empty()) {
+    rule_eval_scratch_.clear();
+  }
+
+  // O(1) generation-stamped cache invalidation (zero memset unless 16-bit counter wraps).
+  if (++byte_mask_cur_gen_ == 0)
+    [[unlikely]] {
+      std::memset(byte_mask_gen_, 0, sizeof(byte_mask_gen_));
+      byte_mask_cur_gen_ = 1;
+    }
+  transform_cache_.reset();
+
+  // Reset rule evaluation state.
+  current_phase_ = 1;
+  current_rule_ = nullptr;
+  current_rule_removed_targets_ = nullptr;
+  if (rule_dirty_flags_ != 0) {
+    clearRuleDirtyState();
+  }
+
+  // Reset TX variables in O(1) for the default namespace.
+  default_tx_variables_.resetToLiteralSize();
+  if (!tx_variables_.empty())
+    [[unlikely]] {
+      if (!engine_.hasExtraTxNamespaces()) {
+        tx_variables_.clear();
+      } else {
+        const auto& ns_sizes = engine_.getTxVariableIndexSize();
+        for (auto it = tx_variables_.begin(); it != tx_variables_.end();) {
+          if (ns_sizes.find(it->first) == ns_sizes.end()) {
+            it = tx_variables_.erase(it);
+          } else {
+            it->second.resetToLiteralSize();
+            ++it;
+          }
+        }
+      }
+    }
+
+  for (auto& flags : rule_remove_flags_) {
+    if (!flags.empty())
+      [[unlikely]] { flags.clear(); }
+  }
+  if (!removed_rule_targets_.empty())
+    [[unlikely]] { removed_rule_targets_.clear(); }
+  allow_phases_.reset();
+
+  for (auto& key : persistent_storage_keys_) {
+    if (key.index() != 0)
+      [[unlikely]] { key = std::monostate{}; }
+  }
+
+  audit_engine_.reset();
+  audit_log_part_.reset();
+  request_body_access_.reset();
+  request_body_processor_.reset();
+  body_processor_gen_ = 0;
+  parse_xml_into_args_.reset();
+  rule_engine_.reset();
+
+  unique_id_.reset();
+  log_callback_ = nullptr;
+  log_user_data_ = nullptr;
+  additional_cond_ = nullptr;
+  additional_cond_user_data_ = nullptr;
+
+  if (!string_pool_.empty())
+    [[unlikely]] { string_pool_.clear(); }
+  string_arena_used_ = 0;
+}
 
 void Transaction::processConnection(std::string_view downstream_ip, short downstream_port,
                                     std::string_view upstream_ip, short upstream_port) {
@@ -107,16 +210,35 @@ void Transaction::processUri(std::string_view request_line) {
 void Transaction::processUri(std::string_view uri, std::string_view method,
                              std::string_view version) {
   WGE_LOG_TRACE("====process uri====");
-  // If request_line_ is empty, reconstruct it using method, URI, and version
+  // If request_line_ is empty, reconstruct it directly in string_arena_ without heap allocation.
   if (request_line_.empty()) {
-    std::string request_line_buffer;
-    request_line_buffer.reserve(method.size() + uri.size() + version.size() + 7);
-    request_line_buffer += method;
-    request_line_buffer += ' ';
-    request_line_buffer += uri;
-    request_line_buffer += " HTTP/";
-    request_line_buffer += version;
-    request_line_ = internString(std::move(request_line_buffer));
+    const size_t total_len = method.size() + 1 + uri.size() + 6 + version.size();
+    char* dst = nullptr;
+    if (string_arena_used_ + total_len <= sizeof(string_arena_))
+      [[likely]] {
+        dst = string_arena_ + string_arena_used_;
+        string_arena_used_ += total_len;
+      }
+    else {
+      string_pool_.emplace_front(total_len, '\0');
+      dst = string_pool_.front().data();
+    }
+    char* p = dst;
+    if (!method.empty()) {
+      ::memcpy(p, method.data(), method.size());
+      p += method.size();
+    }
+    *p++ = ' ';
+    if (!uri.empty()) {
+      ::memcpy(p, uri.data(), uri.size());
+      p += uri.size();
+    }
+    ::memcpy(p, " HTTP/", 6);
+    p += 6;
+    if (!version.empty()) {
+      ::memcpy(p, version.data(), version.size());
+    }
+    request_line_ = std::string_view(dst, total_len);
     // Extract protocol string from the reconstructed request line
     request_line_info_.protocol_ = request_line_.substr(method.size() + uri.size() + 2);
   }
@@ -204,7 +326,7 @@ bool Transaction::processRequestBody(std::string_view body, LogCallback log_call
       // Do nothing
     } break;
     case BodyProcessorType::UrlEncoded: {
-      body_query_param_.init(request_body_, string_pool_);
+      body_query_param_.emplace().init(request_body_, string_pool_);
     } break;
     case BodyProcessorType::MultiPart: {
       std::string_view content_type;
@@ -214,20 +336,25 @@ bool Transaction::processRequestBody(std::string_view body, LogCallback log_call
           content_type = results.front();
         }
       }
-      body_multi_part_.init(content_type, request_body_, engine_.config().upload_file_limit_);
+      body_multi_part_.emplace().init(content_type, request_body_,
+                                      engine_.config().upload_file_limit_);
     } break;
     case BodyProcessorType::Xml: {
-      body_xml_.init(request_body_, string_pool_);
+      auto& xml = body_xml_.emplace();
+      xml.init(request_body_, string_pool_);
       auto option = getParseXmlIntoArgs();
       if (option != ParseXmlIntoArgsOption::Off) {
-        body_query_param_.merge(body_xml_.getTags());
+        if (!body_query_param_.has_value()) {
+          body_query_param_.emplace();
+        }
+        body_query_param_->merge(xml.getTags());
       }
       if (option == ParseXmlIntoArgsOption::OnlyArgs) {
-        body_xml_.clear();
+        body_xml_.reset();
       }
     } break;
     case BodyProcessorType::Json: {
-      body_json_.init(request_body_, string_pool_);
+      body_json_.emplace().init(request_body_, string_pool_);
     } break;
     default: {
       UNREACHABLE();
@@ -301,12 +428,7 @@ void Transaction::setVariableSlow(const std::string& ns, size_t index,
                                   const Common::Variant& value) {
   auto iter_ns = tx_variables_.find(ns);
   if (iter_ns != tx_variables_.end()) {
-    auto& variables = iter_ns->second.variables_;
-    assert(index < variables.size());
-    if (index < variables.size()) {
-      assert(!IS_EMPTY_VARIANT(value));
-      variables[index] = value;
-    }
+    iter_ns->second.set(index, value);
   }
 }
 
@@ -324,12 +446,7 @@ void Transaction::setVariable(const std::string& ns, std::string&& name,
 void Transaction::removeVariableSlow(const std::string& ns, size_t index) {
   auto iter_ns = tx_variables_.find(ns);
   if (iter_ns != tx_variables_.end()) {
-    auto& variables = iter_ns->second.variables_;
-    assert(index < variables.size());
-    if (index < variables.size()) {
-      assert(!IS_EMPTY_VARIANT(variables[index]));
-      variables[index] = EMPTY_VARIANT;
-    }
+    iter_ns->second.remove(index);
   }
 }
 
@@ -348,16 +465,7 @@ void Transaction::removeVariable(const std::string& ns, const std::string& name)
 void Transaction::increaseVariableSlow(const std::string& ns, size_t index, int64_t value) {
   auto iter_ns = tx_variables_.find(ns);
   if (iter_ns != tx_variables_.end()) {
-    auto& variables = iter_ns->second.variables_;
-    assert(index < variables.size());
-    if (index < variables.size()) {
-      auto& variant = variables[index];
-      if (IS_INT_VARIANT(variant))
-        [[likely]] { variant = std::get<int64_t>(variant) + value; }
-      else if (IS_EMPTY_VARIANT(variant)) {
-        variant = value;
-      }
-    }
+    iter_ns->second.increase(index, value);
   }
 }
 
@@ -374,11 +482,7 @@ void Transaction::increaseVariable(const std::string& ns, const std::string& nam
 const Common::Variant& Transaction::getVariableSlow(const std::string& ns, size_t index) const {
   auto iter_ns = tx_variables_.find(ns);
   if (iter_ns != tx_variables_.end()) {
-    auto& variables = iter_ns->second.variables_;
-    assert(index < variables.size());
-    if (index < variables.size()) {
-      return variables[index];
-    }
+    return iter_ns->second.get(index);
   }
 
   return EMPTY_VARIANT;
@@ -421,26 +525,40 @@ Transaction::getVariables(const std::string& ns) const {
     }
   }
 
-  const auto& variables = tx_vars->variables_;
-  results.reserve(variables.size());
-  for (size_t i = 0; i < variables.size(); ++i) {
-    const auto& variable = variables[i];
-    if (!IS_EMPTY_VARIANT(variable)) {
-      if (i < literal_key_size) {
-        results.emplace_back(engine_.getTxVariableIndexReverse(ns, i), &variable);
-      } else {
-        const size_t local_pos = i - tx_vars->literal_size_;
-        if (local_pos < tx_vars->local_index_reverse_.size()) {
-          results.emplace_back(tx_vars->local_index_reverse_[local_pos], &variable);
-        }
+  auto pushSlot = [&](size_t i, const Common::Variant* val) {
+    if (i < literal_key_size) {
+      results.emplace_back(engine_.getTxVariableIndexReverse(ns, i), val);
+    } else {
+      const size_t local_pos = i - tx_vars->literal_size_;
+      if (local_pos < tx_vars->local_index_reverse_.size()) {
+        results.emplace_back(tx_vars->local_index_reverse_[local_pos], val);
       }
+    }
+  };
+
+  const size_t inline_count = static_cast<size_t>(std::popcount(tx_vars->present_bits_[0]) +
+                                                  std::popcount(tx_vars->present_bits_[1]) +
+                                                  std::popcount(tx_vars->present_bits_[2]));
+  results.reserve(inline_count + tx_vars->overflow_.size());
+
+  for (size_t w = 0; w < TxVariables::kInlineWords; ++w) {
+    uint64_t bits = tx_vars->present_bits_[w];
+    while (bits != 0) {
+      const size_t idx = (w << 6) + static_cast<size_t>(std::countr_zero(bits));
+      bits &= bits - 1;
+      pushSlot(idx, &tx_vars->inline_vals_[idx].val);
+    }
+  }
+  for (size_t k = 0; k < tx_vars->overflow_.size(); ++k) {
+    const auto& variable = tx_vars->overflow_[k];
+    if (!IS_EMPTY_VARIANT(variable)) {
+      pushSlot(TxVariables::kInlineCapacity + k, &variable);
     }
   }
   return results;
 }
 
 int64_t Transaction::getVariablesCount(const std::string& ns) const {
-  int64_t count = 0;
   const TxVariables* tx_vars = nullptr;
   if (ns.empty())
     [[likely]] { tx_vars = &default_tx_variables_; }
@@ -451,11 +569,16 @@ int64_t Transaction::getVariablesCount(const std::string& ns) const {
     }
   }
 
-  if (tx_vars) {
-    for (auto& variable : tx_vars->variables_) {
-      if (!IS_EMPTY_VARIANT(variable)) {
-        ++count;
-      }
+  if (!tx_vars) {
+    return 0;
+  }
+
+  int64_t count = static_cast<int64_t>(std::popcount(tx_vars->present_bits_[0]) +
+                                       std::popcount(tx_vars->present_bits_[1]) +
+                                       std::popcount(tx_vars->present_bits_[2]));
+  for (const auto& variable : tx_vars->overflow_) {
+    if (!IS_EMPTY_VARIANT(variable)) {
+      ++count;
     }
   }
   return count;
@@ -466,9 +589,7 @@ bool Transaction::hasVariableSlow(const std::string& ns, size_t index) const {
   if (iter_ns == tx_variables_.end())
     [[unlikely]] { return false; }
 
-  assert(index < iter_ns->second.variables_.size());
-  return index < iter_ns->second.variables_.size() &&
-         !IS_EMPTY_VARIANT(iter_ns->second.variables_[index]);
+  return iter_ns->second.has(index);
 }
 
 bool Transaction::hasVariable(const std::string& ns, const std::string& name) const {
@@ -765,17 +886,17 @@ uint32_t Transaction::checkGateBucketsNonEmpty(uint32_t bucket_mask) const {
     case Gate::kBucketArgsPost:
     case Gate::kBucketArgsPostNames:
       if (!request_body_processor_.has_value()) {
-        has_data = !body_query_param_.getLinked().empty();
+        has_data = body_query_param_.has_value() && !body_query_param_->getLinked().empty();
       } else {
         switch (*request_body_processor_) {
         case BodyProcessorType::MultiPart:
-          has_data = !body_multi_part_.getNameValueLinked().empty();
+          has_data = body_multi_part_.has_value() && !body_multi_part_->getNameValueLinked().empty();
           break;
         case BodyProcessorType::Json:
-          has_data = !body_json_.getKeyValuesLinked().empty();
+          has_data = body_json_.has_value() && !body_json_->getKeyValuesLinked().empty();
           break;
         default:
-          has_data = !body_query_param_.getLinked().empty();
+          has_data = body_query_param_.has_value() && !body_query_param_->getLinked().empty();
           break;
         }
       }
@@ -793,12 +914,18 @@ uint32_t Transaction::checkGateBucketsNonEmpty(uint32_t bucket_mask) const {
       has_data = !request_body_.empty();
       break;
     case Gate::kBucketXml:
-      has_data = !body_xml_.getTagValuesStr().empty() || !body_xml_.getTags().empty() ||
-                 !body_xml_.getAttributes().empty();
+      has_data = body_xml_.has_value() &&
+                 (!body_xml_->getTagValuesStr().empty() || !body_xml_->getTags().empty() ||
+                  !body_xml_->getAttributes().empty());
       break;
     case Gate::kBucketFiles:
     case Gate::kBucketFilesNames:
-      has_data = !body_multi_part_.getNameFileNameLinked().empty();
+      has_data = body_multi_part_.has_value() && !body_multi_part_->getNameFileNameLinked().empty();
+      break;
+    case Gate::kBucketMultipartPartHeaders:
+      has_data = body_multi_part_.has_value() &&
+                 (!body_multi_part_->getHeaders().empty() ||
+                  !body_multi_part_->getNameValueLinked().empty());
       break;
     case Gate::kBucketResponseHeaders:
     case Gate::kBucketResponseHeadersNames:
@@ -846,22 +973,32 @@ void Transaction::computeGateBucketMask(uint8_t bucket, size_t& out_max_len,
   case Gate::kBucketArgsPost:
   case Gate::kBucketArgsPostNames: {
     const bool is_names = (bucket == Gate::kBucketArgsPostNames);
-    const std::vector<std::pair<std::string_view, std::string_view>>* params =
-        &body_query_param_.getLinked();
+    const std::vector<std::pair<std::string_view, std::string_view>>* params = nullptr;
     if (request_body_processor_.has_value()) {
       switch (*request_body_processor_) {
       case BodyProcessorType::MultiPart:
-        params = &body_multi_part_.getNameValueLinked();
+        if (body_multi_part_.has_value()) {
+          params = &body_multi_part_->getNameValueLinked();
+        }
         break;
       case BodyProcessorType::Json:
-        params = &body_json_.getKeyValuesLinked();
+        if (body_json_.has_value()) {
+          params = &body_json_->getKeyValuesLinked();
+        }
         break;
       default:
+        if (body_query_param_.has_value()) {
+          params = &body_query_param_->getLinked();
+        }
         break;
       }
+    } else if (body_query_param_.has_value()) {
+      params = &body_query_param_->getLinked();
     }
-    for (const auto& [k, v] : *params) {
-      accumulate(is_names ? k : v);
+    if (params) {
+      for (const auto& [k, v] : *params) {
+        accumulate(is_names ? k : v);
+      }
     }
   } break;
   case Gate::kBucketRequestCookies:
@@ -912,19 +1049,29 @@ void Transaction::computeGateBucketMask(uint8_t bucket, size_t& out_max_len,
     accumulate(request_body_);
     break;
   case Gate::kBucketXml: {
-    accumulate(body_xml_.getTagValuesStr());
-    for (const auto& elem : body_xml_.getTags()) {
-      accumulate(elem.second);
-    }
-    for (const auto& elem : body_xml_.getAttributes()) {
-      accumulate(elem.second);
+    if (body_xml_.has_value()) {
+      accumulate(body_xml_->getTagValuesStr());
+      for (const auto& elem : body_xml_->getTags()) {
+        accumulate(elem.second);
+      }
+      for (const auto& elem : body_xml_->getAttributes()) {
+        accumulate(elem.second);
+      }
     }
   } break;
   case Gate::kBucketFiles:
   case Gate::kBucketFilesNames: {
-    const bool is_names = (bucket == Gate::kBucketFilesNames);
-    for (const auto& [k, v] : body_multi_part_.getNameFileNameLinked()) {
-      accumulate(is_names ? k : v);
+    if (body_multi_part_.has_value()) {
+      const bool is_names = (bucket == Gate::kBucketFilesNames);
+      for (const auto& [k, v] : body_multi_part_->getNameFileNameLinked()) {
+        accumulate(is_names ? k : v);
+      }
+    }
+  } break;
+  case Gate::kBucketMultipartPartHeaders: {
+    if (body_multi_part_.has_value()) {
+      out_max_len = std::numeric_limits<size_t>::max();
+      out_mask.setAll();
     }
   } break;
   case Gate::kBucketResponseHeaders:
@@ -953,6 +1100,48 @@ void Transaction::computeGateBucketMask(uint8_t bucket, size_t& out_max_len,
     out_max_len = std::numeric_limits<size_t>::max();
     out_mask.setAll();
     break;
+  }
+}
+
+void Transaction::initSingleHeaderGate(bool is_resp, uint32_t& out_present, size_t* out_max_len,
+                                       Common::ByteMask256* out_mask, RulePhaseType phase) const {
+  const auto& gate = engine_.phaseGate(phase);
+  out_present = 0;
+  const auto& target_names = is_resp ? gate.single_resp_headers_ : gate.single_req_headers_;
+  const bool has_traversal = is_resp ? static_cast<bool>(extractor_.response_header_traversal_)
+                                     : static_cast<bool>(extractor_.request_header_traversal_);
+  const bool has_find = is_resp ? static_cast<bool>(extractor_.response_header_find_)
+                                : static_cast<bool>(extractor_.request_header_find_);
+  if (!has_traversal && has_find)
+    [[unlikely]] {
+      const size_t n = target_names.size();
+      out_present = (n >= 32) ? ~0U : ((1U << n) - 1U);
+      for (size_t i = 0; i < n; ++i) {
+        out_max_len[i] = std::numeric_limits<size_t>::max();
+        out_mask[i].setAll();
+      }
+      return;
+    }
+
+  const HeaderList& hdrs = is_resp ? getResponseHeadersList() : getRequestHeadersList();
+  for (const auto& [k, v] : hdrs) {
+    const int8_t idx = gate.lookupSingleHeader(k, is_resp);
+    if (idx < 0) {
+      continue;
+    }
+    const uint32_t bit = 1U << static_cast<uint8_t>(idx);
+    if ((out_present & bit) == 0) {
+      out_present |= bit;
+      out_max_len[idx] = v.size();
+      out_mask[idx] = v.empty() ? Common::ByteMask256{} : getByteMask(v);
+    } else {
+      if (v.size() > out_max_len[idx]) {
+        out_max_len[idx] = v.size();
+      }
+      if (!v.empty()) {
+        out_mask[idx].orWith(getByteMask(v));
+      }
+    }
   }
 }
 
@@ -993,6 +1182,68 @@ inline bool Transaction::process(RulePhaseType phase) {
   size_t bucket_max_len[Gate::kBucketCount];
   Common::ByteMask256 bucket_raw_mask[Gate::kBucketCount];
 
+  bool single_req_init = false;
+  bool single_resp_init = false;
+  uint32_t present_req_headers = 0;
+  uint32_t present_resp_headers = 0;
+  size_t single_req_max_len[Gate::kMaxSingleHeaders];
+  Common::ByteMask256 single_req_mask[Gate::kMaxSingleHeaders];
+  size_t single_resp_max_len[Gate::kMaxSingleHeaders];
+  Common::ByteMask256 single_resp_mask[Gate::kMaxSingleHeaders];
+
+  auto checkMaskAgainstRule = [&](size_t max_len, const Common::ByteMask256& raw_mask,
+                                  const Gate::RuleGateInfo& info) -> bool {
+    const uint8_t tf = info.transform_flags_;
+    const Common::ByteMask256* bailout =
+        (tf & Gate::kTfHasBailout) ? &gate.bailout_masks_[info.bailout_idx_] : nullptr;
+    // Check bailout BEFORE min_len because t:utf8ToUnicode expands 2-4 byte UTF-8
+    // sequences into 6-byte "%uXXXX" strings (increasing length).
+    if (bailout && raw_mask.intersects(*bailout)) {
+      return true;
+    }
+    if (max_len < info.min_len_) {
+      return false;
+    }
+    const Common::ByteMask256* req = gate.req_masks_.data() + info.mask_offset_;
+    const uint8_t req_count = info.mask_count_;
+    if (tf == 0 || tf == Gate::kTfHasBailout) {
+      for (uint8_t k = 0; k < req_count; ++k) {
+        if (!req[k].intersects(raw_mask)) {
+          return false;
+        }
+      }
+      return true;
+    }
+    Common::ByteMask256 eff_mask = raw_mask;
+    if ((tf & Gate::kTfAddSlashOnBackslash) && raw_mask.test('\\')) {
+      eff_mask.set('/');
+    }
+    if ((tf & Gate::kTfAddSpaceOnPlus) && raw_mask.test('+')) {
+      eff_mask.set(' ');
+    }
+    if ((tf & Gate::kTfAddSpaceOnNull) && raw_mask.test(0)) {
+      eff_mask.set(' ');
+    }
+    if ((tf & Gate::kTfAddSpaceOnWs) && raw_mask.intersects(kNonSpaceWsMask)) {
+      eff_mask.set(' ');
+    }
+    if ((tf & Gate::kTfAddSpaceOnCmdLine) && raw_mask.intersects(kCmdLineSpaceMask)) {
+      eff_mask.set(' ');
+    }
+    if ((tf & Gate::kTfAddSpaceOnComment) && eff_mask.test('/') && eff_mask.test('*')) {
+      eff_mask.set(' ');
+    }
+    if (tf & Gate::kTfFoldLower) {
+      eff_mask = eff_mask.foldAsciiUpperToLower();
+    }
+    for (uint8_t k = 0; k < req_count; ++k) {
+      if (!req[k].intersects(eff_mask)) {
+        return false;
+      }
+    }
+    return true;
+  };
+
   // Traverse the rules and evaluate them
   auto& rule_remove_flag = rule_remove_flags_[phase - 1];
   for (size_t rule_idx = 0; rule_idx < rule_count;) {
@@ -1003,7 +1254,7 @@ inline bool Transaction::process(RulePhaseType phase) {
         continue;
       }
 
-    // Zero-startup-cost, sound empty-bucket + lazy ByteMask256 prefilter gating
+    // Zero-startup-cost, sound empty-bucket + hot single-header + lazy ByteMask256 gating
     if (use_gate) {
       if (body_processor_gen_ != saved_body_proc_gen)
         [[unlikely]] {
@@ -1016,90 +1267,63 @@ inline bool Transaction::process(RulePhaseType phase) {
       const auto& info = gate.rule_infos_[rule_idx];
       const uint8_t mode = info.mode_;
       if (mode != static_cast<uint8_t>(Gate::RuleGateMode::None)) {
-        const uint32_t unchecked = info.target_mask_ & ~empty_checked_buckets;
-        if (unchecked != 0)
-          [[unlikely]] {
-            non_empty_buckets |= checkGateBucketsNonEmpty(unchecked);
-            empty_checked_buckets |= unchecked;
-          }
-
-        uint32_t active_buckets = info.target_mask_ & non_empty_buckets;
-        bool might_match = (active_buckets != 0);
-
-        if (might_match && mode == static_cast<uint8_t>(Gate::RuleGateMode::ByteMask)) {
-          might_match = false;
-          const uint8_t tf = info.transform_flags_;
-          const Common::ByteMask256* bailout =
-              (tf & Gate::kTfHasBailout) ? &gate.bailout_masks_[info.bailout_idx_] : nullptr;
-          const Common::ByteMask256* req = gate.req_masks_.data() + info.mask_offset_;
-          const uint8_t req_count = info.mask_count_;
-          const size_t min_len = info.min_len_;
-
-          while (active_buckets != 0) {
-            const uint8_t b = static_cast<uint8_t>(std::countr_zero(active_buckets));
-            active_buckets &= active_buckets - 1;
-            const uint32_t bbit = 1U << b;
-
-            if ((mask_computed_buckets & bbit) == 0)
+        bool might_match = false;
+        if (info.single_header_idx_ >= 0) {
+          const uint8_t hidx = static_cast<uint8_t>(info.single_header_idx_);
+          const uint32_t hbit = 1U << hidx;
+          if (!info.is_resp_header_) {
+            if (!single_req_init)
               [[unlikely]] {
-                computeGateBucketMask(b, bucket_max_len[b], bucket_raw_mask[b]);
-                mask_computed_buckets |= bbit;
+                initSingleHeaderGate(false, present_req_headers, single_req_max_len,
+                                     single_req_mask, phase);
+                single_req_init = true;
               }
-
-            const Common::ByteMask256& raw_mask = bucket_raw_mask[b];
-            // Check bailout BEFORE min_len because t:utf8ToUnicode expands 2-4 byte UTF-8
-            // sequences into 6-byte "%uXXXX" strings (increasing length).
-            if (bailout && raw_mask.intersects(*bailout)) {
-              might_match = true;
-              break;
+            if ((present_req_headers & hbit) != 0) {
+              might_match = (mode != static_cast<uint8_t>(Gate::RuleGateMode::ByteMask)) ||
+                            checkMaskAgainstRule(single_req_max_len[hidx], single_req_mask[hidx],
+                                                 info);
+            }
+          } else {
+            if (!single_resp_init)
+              [[unlikely]] {
+                initSingleHeaderGate(true, present_resp_headers, single_resp_max_len,
+                                     single_resp_mask, phase);
+                single_resp_init = true;
+              }
+            if ((present_resp_headers & hbit) != 0) {
+              might_match = (mode != static_cast<uint8_t>(Gate::RuleGateMode::ByteMask)) ||
+                            checkMaskAgainstRule(single_resp_max_len[hidx], single_resp_mask[hidx],
+                                                 info);
+            }
+          }
+        } else {
+          const uint32_t unchecked = info.target_mask_ & ~empty_checked_buckets;
+          if (unchecked != 0)
+            [[unlikely]] {
+              non_empty_buckets |= checkGateBucketsNonEmpty(unchecked);
+              empty_checked_buckets |= unchecked;
             }
 
-            if (bucket_max_len[b] < min_len) {
-              continue;
-            }
+          uint32_t active_buckets = info.target_mask_ & non_empty_buckets;
+          might_match = (active_buckets != 0);
 
-            bool bucket_ok = true;
-            if (tf == 0 || tf == Gate::kTfHasBailout) {
-              for (uint8_t k = 0; k < req_count; ++k) {
-                if (!req[k].intersects(raw_mask)) {
-                  bucket_ok = false;
-                  break;
+          if (might_match && mode == static_cast<uint8_t>(Gate::RuleGateMode::ByteMask)) {
+            might_match = false;
+            while (active_buckets != 0) {
+              const uint8_t b = static_cast<uint8_t>(std::countr_zero(active_buckets));
+              active_buckets &= active_buckets - 1;
+              const uint32_t bbit = 1U << b;
+
+              if ((mask_computed_buckets & bbit) == 0)
+                [[unlikely]] {
+                  computeGateBucketMask(b, bucket_max_len[b], bucket_raw_mask[b]);
+                  mask_computed_buckets |= bbit;
                 }
-              }
-            } else {
-              Common::ByteMask256 eff_mask = raw_mask;
-              if ((tf & Gate::kTfAddSlashOnBackslash) && raw_mask.test('\\')) {
-                eff_mask.set('/');
-              }
-              if ((tf & Gate::kTfAddSpaceOnPlus) && raw_mask.test('+')) {
-                eff_mask.set(' ');
-              }
-              if ((tf & Gate::kTfAddSpaceOnNull) && raw_mask.test(0)) {
-                eff_mask.set(' ');
-              }
-              if ((tf & Gate::kTfAddSpaceOnWs) && raw_mask.intersects(kNonSpaceWsMask)) {
-                eff_mask.set(' ');
-              }
-              if ((tf & Gate::kTfAddSpaceOnCmdLine) && raw_mask.intersects(kCmdLineSpaceMask)) {
-                eff_mask.set(' ');
-              }
-              if ((tf & Gate::kTfAddSpaceOnComment) && eff_mask.test('/') && eff_mask.test('*')) {
-                eff_mask.set(' ');
-              }
-              if (tf & Gate::kTfFoldLower) {
-                eff_mask = eff_mask.foldAsciiUpperToLower();
-              }
-              for (uint8_t k = 0; k < req_count; ++k) {
-                if (!req[k].intersects(eff_mask)) {
-                  bucket_ok = false;
-                  break;
-                }
-              }
-            }
 
-            if (bucket_ok) {
-              might_match = true;
-              break;
+              if (checkMaskAgainstRule(bucket_max_len[b], bucket_raw_mask[b], info)) {
+                might_match = true;
+                break;
+              }
             }
           }
         }
@@ -1236,10 +1460,10 @@ inline size_t Transaction::getOrCreateLocalVariableIndex(const std::string& ns,
               static_cast<char>(Common::asciiToLower(static_cast<unsigned char>(c))));
         }
         auto inserted_iter = tx_variables_.emplace(ns, TxVariables{}).first;
-        inserted_iter->second.local_index_.emplace(less_case_key, 0);
+        const size_t new_index = inserted_iter->second.appendEmpty();
+        inserted_iter->second.local_index_.emplace(less_case_key, new_index);
         inserted_iter->second.local_index_reverse_.emplace_back(std::move(less_case_key));
-        inserted_iter->second.variables_.emplace_back();
-        return 0;
+        return new_index;
       }
     tx_vars = &iter_ns->second;
   }
@@ -1256,12 +1480,10 @@ inline size_t Transaction::getOrCreateLocalVariableIndex(const std::string& ns,
     if (iter != tx_vars->local_index_.end())
       [[likely]] { return iter->second; }
 
-    auto& variables = tx_vars->variables_;
-    const size_t new_index = variables.size();
+    const size_t new_index = tx_vars->appendEmpty();
     std::string lower_str(lower_sv);
     tx_vars->local_index_.emplace(lower_str, new_index);
     tx_vars->local_index_reverse_.emplace_back(std::move(lower_str));
-    variables.emplace_back();
     return new_index;
   }
 
@@ -1274,11 +1496,9 @@ inline size_t Transaction::getOrCreateLocalVariableIndex(const std::string& ns,
   auto iter = tx_vars->local_index_.find(less_case_key);
   if (iter == tx_vars->local_index_.end())
     [[unlikely]] {
-      auto& variables = tx_vars->variables_;
-      const size_t new_index = variables.size();
+      const size_t new_index = tx_vars->appendEmpty();
       tx_vars->local_index_.emplace(less_case_key, new_index);
       tx_vars->local_index_reverse_.emplace_back(std::move(less_case_key));
-      variables.emplace_back();
       return new_index;
     }
 
@@ -1291,15 +1511,7 @@ void Transaction::initCookiesList() const {
 
   cookies_list_.emplace();
 
-  if (!extractor_.request_header_find_) {
-    return;
-  }
-
-  // Get the cookies from the request headers
-  std::vector<std::string_view> result = extractor_.request_header_find_("cookie");
-
-  // Parse the cookies into a contiguous vector
-  for (auto& cookies : result) {
+  auto parseCookieHeader = [&](std::string_view cookies) {
     size_t begin = 0;
     size_t end = 0;
     while (end != std::string_view::npos) {
@@ -1313,6 +1525,33 @@ void Transaction::initCookiesList() const {
       }
       begin = end + 1;
     }
+  };
+
+  // Fast path: if request_headers_list_ is already populated via traversal, scan it directly
+  // without invoking request_header_find_("cookie") + vector allocation.
+  if (request_headers_list_.has_value() && extractor_.request_header_traversal_) {
+    for (const auto& [k, v] : *request_headers_list_) {
+      if (k.size() == 6 &&
+          (Common::asciiToLower(static_cast<unsigned char>(k[0])) == 'c') &&
+          (Common::asciiToLower(static_cast<unsigned char>(k[1])) == 'o') &&
+          (Common::asciiToLower(static_cast<unsigned char>(k[2])) == 'o') &&
+          (Common::asciiToLower(static_cast<unsigned char>(k[3])) == 'k') &&
+          (Common::asciiToLower(static_cast<unsigned char>(k[4])) == 'i') &&
+          (Common::asciiToLower(static_cast<unsigned char>(k[5])) == 'e')) {
+        parseCookieHeader(v);
+      }
+    }
+    return;
+  }
+
+  if (!extractor_.request_header_find_) {
+    return;
+  }
+
+  // Get the cookies from the request headers
+  std::vector<std::string_view> result = extractor_.request_header_find_("cookie");
+  for (auto& cookies : result) {
+    parseCookieHeader(cookies);
   }
 }
 

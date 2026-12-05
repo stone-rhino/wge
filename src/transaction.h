@@ -22,12 +22,14 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstring>
 #include <forward_list>
 #include <functional>
 #include <memory>
 #include <optional>
 #include <string_view>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #include <variant>
@@ -74,6 +76,13 @@ protected:
 
 public:
   ~Transaction();
+
+  /**
+   * Reset all per-request transaction state so this Transaction instance can be reused across
+   * requests (e.g. in Envoy worker-thread pools) with zero heap reallocations and identical
+   * semantics to a fresh Engine::makeTransaction().
+   */
+  void reset();
 
 public:
   // The connection info
@@ -142,9 +151,9 @@ public:
           transform_list_(transform_list) {}
   };
 
-  // Zero-allocation 64-set x 2-way (128-slot) inline memoization cache for transformations.
-  // Default-constructed string_view (data() == nullptr) caches a no-op/failed transformation;
-  // non-null string_view caches the interned transformed value.
+  // Zero-allocation 64-set x 2-way (128-slot) generation-stamped inline memoization cache for
+  // transformations. Default-constructed string_view (data() == nullptr) caches a no-op/failed
+  // transformation; non-null string_view caches the interned transformed value.
   class InlineTransformCache {
   public:
     static constexpr size_t kSetBits = 6;
@@ -153,12 +162,15 @@ public:
 
     inline bool find(const char* data, uint64_t size_and_id, std::string_view& out_value) const {
       const size_t base = setIndex(data, size_and_id) << 1;
-      if (keys_data_[base] == data && keys_size_id_[base] == size_and_id)
+      const uint16_t gen = cur_gen_;
+      if (slot_gen_[base] == gen && keys_data_[base] == data &&
+          keys_size_id_[base] == size_and_id)
         [[likely]] {
           out_value = values_[base].sv;
           return true;
         }
-      if (keys_data_[base + 1] == data && keys_size_id_[base + 1] == size_and_id) {
+      if (slot_gen_[base + 1] == gen && keys_data_[base + 1] == data &&
+          keys_size_id_[base + 1] == size_and_id) {
         out_value = values_[base + 1].sv;
         return true;
       }
@@ -168,19 +180,31 @@ public:
     inline void insert(const char* data, uint64_t size_and_id, std::string_view value) {
       const size_t set = setIndex(data, size_and_id);
       const size_t base = set << 1;
+      const uint16_t gen = cur_gen_;
       size_t slot;
-      if (keys_data_[base] == nullptr) {
+      if (slot_gen_[base] != gen) {
         slot = base;
-      } else if (keys_data_[base + 1] == nullptr) {
+      } else if (slot_gen_[base + 1] != gen) {
         slot = base + 1;
       } else {
-        uint8_t victim = victim_[set];
-        victim_[set] = static_cast<uint8_t>(victim ^ 1);
+        const uint64_t bit = 1ULL << set;
+        const size_t victim = (victim_bits_ & bit) ? 1U : 0U;
+        victim_bits_ ^= bit;
         slot = base + victim;
       }
+      slot_gen_[slot] = gen;
       keys_data_[slot] = data;
       keys_size_id_[slot] = size_and_id;
-      values_[slot].sv = value;
+      std::construct_at(&values_[slot].sv, value);
+    }
+
+    inline void reset() {
+      if (++cur_gen_ == 0)
+        [[unlikely]] {
+          std::memset(slot_gen_, 0, sizeof(slot_gen_));
+          cur_gen_ = 1;
+        }
+      victim_bits_ = 0;
     }
 
   private:
@@ -197,11 +221,13 @@ public:
       StringViewSlot() {}
     };
 
-    // Only keys_data_ (1KB) and victim_ (64B) are zero-initialized in ctor.
-    const char* keys_data_[kSlots]{};
+    // Only slot_gen_ (256B), cur_gen_ (2B), and victim_bits_ (8B) are initialized in ctor.
+    uint16_t slot_gen_[kSlots]{};
+    uint16_t cur_gen_{1};
+    uint64_t victim_bits_{0};
+    const char* keys_data_[kSlots];
     uint64_t keys_size_id_[kSlots];
     StringViewSlot values_[kSlots];
-    uint8_t victim_[kSets]{};
   };
 
   using TransformCache = InlineTransformCache;
@@ -331,10 +357,30 @@ public:
   std::string_view getRequestBody() const { return request_body_; }
   std::string_view getResponseBody() const { return response_body_; }
   const ResponseLineInfo& getResponseLineInfo() const { return response_line_info_; }
-  const Common::Ragel::QueryParam& getBodyQueryParam() const { return body_query_param_; }
-  const Common::Ragel::MultiPart& getBodyMultiPart() const { return body_multi_part_; }
-  const Common::Ragel::Xml& getBodyXml() const { return body_xml_; }
-  const Common::Ragel::Json& getBodyJson() const { return body_json_; }
+  const Common::Ragel::QueryParam& getBodyQueryParam() const {
+    if (body_query_param_.has_value())
+      [[unlikely]] { return *body_query_param_; }
+    static const Common::Ragel::QueryParam kEmpty;
+    return kEmpty;
+  }
+  const Common::Ragel::MultiPart& getBodyMultiPart() const {
+    if (body_multi_part_.has_value())
+      [[unlikely]] { return *body_multi_part_; }
+    static const Common::Ragel::MultiPart kEmpty;
+    return kEmpty;
+  }
+  const Common::Ragel::Xml& getBodyXml() const {
+    if (body_xml_.has_value())
+      [[unlikely]] { return *body_xml_; }
+    static const Common::Ragel::Xml kEmpty;
+    return kEmpty;
+  }
+  const Common::Ragel::Json& getBodyJson() const {
+    if (body_json_.has_value())
+      [[unlikely]] { return *body_json_; }
+    static const Common::Ragel::Json kEmpty;
+    return kEmpty;
+  }
   const std::string& getReqBodyErrorMsg() const { return req_body_error_msg_; }
   const std::unordered_multimap<std::string_view, std::string_view>& getCookies() const {
     initCookies();
@@ -363,11 +409,14 @@ public:
     const size_t slot = ((reinterpret_cast<uintptr_t>(subject.data()) * 0x9e3779b97f4a7c15ULL) ^
                          (subject.size() * 0xbf58476d1ce4e5b9ULL)) >>
                         (64 - kByteMaskCacheBits);
-    if (byte_mask_keys_[slot] != subject.data() || byte_mask_sizes_[slot] != subject.size())
+    const uint16_t gen = byte_mask_cur_gen_;
+    if (byte_mask_gen_[slot] != gen || byte_mask_keys_[slot] != subject.data() ||
+        byte_mask_sizes_[slot] != subject.size())
       [[unlikely]] {
+        byte_mask_gen_[slot] = gen;
         byte_mask_keys_[slot] = subject.data();
         byte_mask_sizes_[slot] = subject.size();
-        byte_mask_vals_[slot].val = Common::ByteMask256::compute(subject);
+        std::construct_at(&byte_mask_vals_[slot].val, Common::ByteMask256::compute(subject));
       }
     return byte_mask_vals_[slot].val;
   }
@@ -403,13 +452,7 @@ public:
   void setVariable(const std::string& ns, size_t index, const Common::Variant& value) {
     if (ns.empty())
       [[likely]] {
-        auto& variables = default_tx_variables_.variables_;
-        assert(index < variables.size());
-        if (index < variables.size())
-          [[likely]] {
-            assert(!IS_EMPTY_VARIANT(value));
-            variables[index] = value;
-          }
+        default_tx_variables_.set(index, value);
         return;
       }
     setVariableSlow(ns, index, value);
@@ -440,13 +483,7 @@ public:
   void removeVariable(const std::string& ns, size_t index) {
     if (ns.empty())
       [[likely]] {
-        auto& variables = default_tx_variables_.variables_;
-        assert(index < variables.size());
-        if (index < variables.size())
-          [[likely]] {
-            assert(!IS_EMPTY_VARIANT(variables[index]));
-            variables[index] = EMPTY_VARIANT;
-          }
+        default_tx_variables_.remove(index);
         return;
       }
     removeVariableSlow(ns, index);
@@ -476,17 +513,7 @@ public:
   void increaseVariable(const std::string& ns, size_t index, int64_t value = 1) {
     if (ns.empty())
       [[likely]] {
-        auto& variables = default_tx_variables_.variables_;
-        assert(index < variables.size());
-        if (index < variables.size())
-          [[likely]] {
-            auto& variant = variables[index];
-            if (IS_INT_VARIANT(variant))
-              [[likely]] { variant = std::get<int64_t>(variant) + value; }
-            else if (IS_EMPTY_VARIANT(variant)) {
-              variant = value;
-            }
-          }
+        default_tx_variables_.increase(index, value);
         return;
       }
     increaseVariableSlow(ns, index, value);
@@ -514,13 +541,7 @@ public:
    */
   const Common::Variant& getVariable(const std::string& ns, size_t index) const {
     if (ns.empty())
-      [[likely]] {
-        const auto& variables = default_tx_variables_.variables_;
-        assert(index < variables.size());
-        if (index < variables.size())
-          [[likely]] { return variables[index]; }
-        return EMPTY_VARIANT;
-      }
+      [[likely]] { return default_tx_variables_.get(index); }
     return getVariableSlow(ns, index);
   }
 
@@ -563,11 +584,7 @@ public:
    */
   bool hasVariable(const std::string& ns, size_t index) const {
     if (ns.empty())
-      [[likely]] {
-        const auto& variables = default_tx_variables_.variables_;
-        assert(index < variables.size());
-        return index < variables.size() && !IS_EMPTY_VARIANT(variables[index]);
-      }
+      [[likely]] { return default_tx_variables_.has(index); }
     return hasVariableSlow(ns, index);
   }
 
@@ -895,6 +912,8 @@ private:
   uint32_t checkGateBucketsNonEmpty(uint32_t bucket_mask) const;
   void computeGateBucketMask(uint8_t bucket, size_t& out_max_len,
                              Common::ByteMask256& out_mask) const;
+  void initSingleHeaderGate(bool is_resp, uint32_t& out_present, size_t* out_max_len,
+                            Common::ByteMask256* out_mask, RulePhaseType phase) const;
   inline std::optional<size_t> getLocalVariableIndex(const std::string& ns,
                                                      const std::string& key) const;
   inline size_t getOrCreateLocalVariableIndex(const std::string& ns, const std::string& key);
@@ -913,10 +932,10 @@ private:
   ResponseLineInfo response_line_info_;
   std::string_view request_body_;
   std::string_view response_body_;
-  Common::Ragel::QueryParam body_query_param_;
-  Common::Ragel::MultiPart body_multi_part_;
-  Common::Ragel::Xml body_xml_;
-  Common::Ragel::Json body_json_;
+  std::optional<Common::Ragel::QueryParam> body_query_param_;
+  std::optional<Common::Ragel::MultiPart> body_multi_part_;
+  std::optional<Common::Ragel::Xml> body_xml_;
+  std::optional<Common::Ragel::Json> body_json_;
   std::string req_body_error_msg_;
   mutable std::optional<std::unordered_multimap<std::string_view, std::string_view>> cookies_;
   mutable std::optional<CookieList> cookies_list_;
@@ -932,8 +951,11 @@ private:
     Common::ByteMask256 val;
     ByteMaskSlot() {}
   };
-  // Split tag/value arrays: only the 64 key pointers (512B) are zero-initialized in ctor.
-  mutable const char* byte_mask_keys_[kByteMaskCacheSize]{};
+  // Generation-stamped 64-slot byte-mask cache: only 128B of slot generations zeroed in ctor,
+  // and O(1) generation bump in reset().
+  mutable uint16_t byte_mask_gen_[kByteMaskCacheSize]{};
+  mutable uint16_t byte_mask_cur_gen_{1};
+  mutable const char* byte_mask_keys_[kByteMaskCacheSize];
   mutable size_t byte_mask_sizes_[kByteMaskCacheSize];
   mutable ByteMaskSlot byte_mask_vals_[kByteMaskCacheSize];
 
@@ -958,11 +980,154 @@ private:
   };
 
   struct TxVariables {
-    absl::InlinedVector<Common::Variant, 192> variables_;
+    static_assert(std::is_trivially_copyable_v<Common::Variant> &&
+                  std::is_trivially_destructible_v<Common::Variant>);
+    static constexpr size_t kInlineWords = 3; // 192 inline slots (covers OWASP CRS literal TX vars)
+    static constexpr size_t kInlineCapacity = kInlineWords * 64;
+
+    union VariantSlot {
+      uint8_t uninit;
+      Common::Variant val;
+      VariantSlot() {}
+    };
+
+    // Only present_bits_ (24B) is zeroed in ctor; inline_vals_ (4.6KB) is lazily populated.
+    uint64_t present_bits_[kInlineWords]{0, 0, 0};
     size_t literal_size_{0};
+    size_t total_size_{0};
+    VariantSlot inline_vals_[kInlineCapacity];
+    std::vector<Common::Variant> overflow_;
     boost::unordered_flat_map<std::string, size_t, TransparentStringHash, TransparentStringEqual>
         local_index_;
     std::vector<std::string> local_index_reverse_;
+
+    inline void initLiteralSize(size_t size) {
+      literal_size_ = size;
+      total_size_ = size;
+      if (size > kInlineCapacity)
+        [[unlikely]] { overflow_.resize(size - kInlineCapacity); }
+    }
+
+    inline void resetToLiteralSize() {
+      present_bits_[0] = 0;
+      present_bits_[1] = 0;
+      present_bits_[2] = 0;
+      total_size_ = literal_size_;
+      if (!overflow_.empty())
+        [[unlikely]] {
+          const size_t target_overflow =
+              (literal_size_ > kInlineCapacity) ? (literal_size_ - kInlineCapacity) : 0;
+          overflow_.assign(target_overflow, EMPTY_VARIANT);
+        }
+      if (!local_index_.empty())
+        [[unlikely]] {
+          local_index_.clear();
+          local_index_reverse_.clear();
+        }
+    }
+
+    inline size_t appendEmpty() {
+      const size_t idx = total_size_++;
+      if (idx >= kInlineCapacity)
+        [[unlikely]] { overflow_.emplace_back(); }
+      return idx;
+    }
+
+    inline bool has(size_t index) const {
+      assert(index < total_size_);
+      if (index < kInlineCapacity)
+        [[likely]] {
+          return index < total_size_ &&
+                 (present_bits_[index >> 6] & (1ULL << (index & 63))) != 0;
+        }
+      const size_t ov = index - kInlineCapacity;
+      return ov < overflow_.size() && !IS_EMPTY_VARIANT(overflow_[ov]);
+    }
+
+    inline const Common::Variant& get(size_t index) const {
+      assert(index < total_size_);
+      if (index < kInlineCapacity)
+        [[likely]] {
+          if (index < total_size_ && (present_bits_[index >> 6] & (1ULL << (index & 63))) != 0) {
+            return inline_vals_[index].val;
+          }
+          return EMPTY_VARIANT;
+        }
+      const size_t ov = index - kInlineCapacity;
+      if (ov < overflow_.size()) {
+        return overflow_[ov];
+      }
+      return EMPTY_VARIANT;
+    }
+
+    inline void set(size_t index, const Common::Variant& value) {
+      assert(index < total_size_);
+      assert(!IS_EMPTY_VARIANT(value));
+      if (index < kInlineCapacity)
+        [[likely]] {
+          if (index < total_size_)
+            [[likely]] {
+              std::construct_at(&inline_vals_[index].val, value);
+              present_bits_[index >> 6] |= (1ULL << (index & 63));
+            }
+          return;
+        }
+      const size_t ov = index - kInlineCapacity;
+      if (ov < overflow_.size()) {
+        overflow_[ov] = value;
+      }
+    }
+
+    inline void remove(size_t index) {
+      assert(index < total_size_);
+      if (index < kInlineCapacity)
+        [[likely]] {
+          if (index < total_size_)
+            [[likely]] {
+              assert((present_bits_[index >> 6] & (1ULL << (index & 63))) != 0);
+              present_bits_[index >> 6] &= ~(1ULL << (index & 63));
+            }
+          return;
+        }
+      const size_t ov = index - kInlineCapacity;
+      if (ov < overflow_.size()) {
+        assert(!IS_EMPTY_VARIANT(overflow_[ov]));
+        overflow_[ov] = EMPTY_VARIANT;
+      }
+    }
+
+    inline void increase(size_t index, int64_t value) {
+      assert(index < total_size_);
+      if (index < kInlineCapacity)
+        [[likely]] {
+          if (index < total_size_)
+            [[likely]] {
+              const uint64_t bit = 1ULL << (index & 63);
+              uint64_t& word = present_bits_[index >> 6];
+              if (word & bit)
+                [[likely]] {
+                  if (IS_INT_VARIANT(inline_vals_[index].val))
+                    [[likely]] {
+                      inline_vals_[index].val = std::get<int64_t>(inline_vals_[index].val) + value;
+                    }
+                }
+              else {
+                std::construct_at(&inline_vals_[index].val, value);
+                word |= bit;
+              }
+            }
+          return;
+        }
+      const size_t ov = index - kInlineCapacity;
+      if (ov < overflow_.size()) {
+        auto& variant = overflow_[ov];
+        if (IS_INT_VARIANT(variant))
+          [[likely]] { variant = std::get<int64_t>(variant) + value; }
+        else if (IS_EMPTY_VARIANT(variant)) {
+          variant = value;
+        }
+      }
+    }
   };
   TxVariables default_tx_variables_;
   size_t default_tx_literal_size_{0};
