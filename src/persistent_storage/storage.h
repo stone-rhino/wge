@@ -176,7 +176,17 @@ private:
     if (ttl_ms <= 0) {
       return TimePoint::max();
     }
-    return now + std::chrono::milliseconds{ttl_ms};
+    constexpr int64_t kMaxDurMs =
+        std::chrono::duration_cast<std::chrono::milliseconds>(TimePoint::duration::max()).count();
+    if (ttl_ms >= kMaxDurMs) {
+      return TimePoint::max();
+    }
+    const auto ttl_dur =
+        std::chrono::duration_cast<TimePoint::duration>(std::chrono::milliseconds{ttl_ms});
+    if (now >= TimePoint{} && ttl_dur >= TimePoint::max() - now) {
+      return TimePoint::max();
+    }
+    return now + ttl_dur;
   }
 
   void eraseNodeLocked(TypeShard& shard, CollectionMap::iterator iter);

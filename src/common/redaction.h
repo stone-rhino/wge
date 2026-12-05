@@ -285,7 +285,8 @@ public:
       if (token.empty()) {
         continue;
       }
-      if (token.size() < 2 || token.front() != '[' || token.back() != ']') {
+      if (token.size() < 2 || token.front() != '[' || token.back() != ']' ||
+          token.find(']', 1) != token.size() - 1) {
         all_bracketed = false;
       }
       max_token_len = std::max(max_token_len, token.size());

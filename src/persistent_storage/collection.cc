@@ -406,6 +406,11 @@ Collection::incrementSlidingWindow(std::string_view key, std::chrono::millisecon
     sweepExpiredWindowsLocked(now);
   }
 
+  const auto window_ttl = (window_size.count() > std::numeric_limits<int64_t>::max() / 2)
+                              ? std::chrono::milliseconds::max()
+                              : (window_size * 2);
+  const TimePoint window_expiry = computeExpiry(window_ttl, now);
+
   std::list<SlidingWindowNode>::iterator list_it;
   auto iter = windows_.find(key);
   if (iter != windows_.end()) {
@@ -421,13 +426,13 @@ Collection::incrementSlidingWindow(std::string_view key, std::chrono::millisecon
       list_it->current_count = delta;
       list_it->window_index = cur_idx;
     }
-    list_it->expires_at = now + window_size * 2;
+    list_it->expires_at = window_expiry;
     window_lru_.splice(window_lru_.begin(), window_lru_, list_it);
   } else {
     const size_t max_entries = max_entries_.load(std::memory_order_acquire);
     evictWindowsIfNeededLocked(max_entries, now);
     window_lru_.emplace_front(
-        SlidingWindowNode{std::string(key), cur_idx, delta, 0, now + window_size * 2});
+        SlidingWindowNode{std::string(key), cur_idx, delta, 0, window_expiry});
     list_it = window_lru_.begin();
     windows_.emplace(std::string_view(list_it->key), list_it);
   }

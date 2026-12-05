@@ -53,6 +53,7 @@ public:
   PropertyStore(PropertyStore&& other)
       : string_pool_(std::move(other.string_pool_)),
         property_tree_(std::move(other.property_tree_)) {
+    other.property_tree_.clear();
     property_tree_.rebindParentPointers(nullptr);
   }
   PropertyStore& operator=(PropertyStore&& other) {
@@ -60,6 +61,7 @@ public:
       property_tree_.clear();
       string_pool_ = std::move(other.string_pool_);
       property_tree_ = std::move(other.property_tree_);
+      other.property_tree_.clear();
       property_tree_.rebindParentPointers(nullptr);
     }
     return *this;

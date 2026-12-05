@@ -68,6 +68,13 @@ TEST(EnvoyHardeningTest, PersistentStorageEntryTtlAndLazySweep) {
   EXPECT_EQ(col.expiredCount(), 1u);
   EXPECT_EQ(col.sizeAt(t0 + 100ms), 2u);
 
+  // Huge TTL saturates safely to TimePoint::max() without signed overflow UB.
+  col.set("huge_ttl_key", std::string_view("forever"), std::chrono::milliseconds::max(), t0);
+  auto huge_v = col.getAt("huge_ttl_key", t0 + 100000ms);
+  ASSERT_TRUE(std::holds_alternative<std::string>(huge_v));
+  EXPECT_EQ(std::get<std::string>(huge_v), "forever");
+  EXPECT_TRUE(col.erase("huge_ttl_key"));
+
   // Extend long_key via setExpire.
   EXPECT_TRUE(col.setExpire("long_key", 1000ms, t0 + 200ms));
   EXPECT_FALSE(col.setExpire("short_key", 1000ms, t0 + 200ms));
@@ -165,6 +172,11 @@ TEST(EnvoyHardeningTest, PersistentStorageSlidingWindowCounters) {
   EXPECT_NEAR(over.estimated_count, 11.0, 1e-6);
   EXPECT_TRUE(over.exceeded);
 
+  // Huge window_size saturates safely without signed overflow UB.
+  auto huge_w = col.incrementSlidingWindow("huge_win", std::chrono::milliseconds::max(), 10, 1,
+                                           base + 100ms);
+  EXPECT_EQ(huge_w.current_window_count, 1u);
+
   // After 2 full windows without traffic, count decays to 0.
   EXPECT_DOUBLE_EQ(col.getSlidingWindowCount("login", 1000ms, base + 4000ms), 0.0);
 }
@@ -251,6 +263,7 @@ TEST(EnvoyHardeningTest, PropertyStoreArenaStabilityReloadAndMove) {
     auto rt = temp.loadFromJsonString(json1);
     ASSERT_TRUE(rt.has_value());
     moved_store = std::move(temp);
+    EXPECT_TRUE(temp.getPropertyTree().empty());
   }
 
   // Verify every string_view and parent pointer remains valid after move (ASan verifies zero UAF).
@@ -586,6 +599,14 @@ TEST(EnvoyHardeningTest, RedactionReversibleTokenizationAndCollisionAvoidance) {
   const std::string llm_reply = "I emailed [EMAIL_2] regarding [SSN_2] (see [EMAIL_1]).";
   EXPECT_EQ(res.restore(llm_reply),
             "I emailed bob@corp.io regarding 999-88-7777 (see [EMAIL_1]).");
+
+  // Category containing ']' (e.g. "A]B" -> "[A]B_1]") must still restore accurately.
+  const std::string bracket_in = "secret=top_secret_val";
+  Common::RedactionPlan bracket_plan;
+  bracket_plan.addSpan(7, bracket_in.size(), "A]B");
+  auto bracket_res = bracket_plan.applyReversible(bracket_in);
+  EXPECT_EQ(bracket_res.output, "secret=[A]B_1]");
+  EXPECT_EQ(bracket_res.restore(bracket_res.output), bracket_in);
 }
 
 // ============================================================================

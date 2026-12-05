@@ -196,6 +196,10 @@ Storage::getOrCreateCollection(Type type, std::string_view collection_name, Time
   }
 
   std::unique_lock<std::shared_mutex> ulock(shard.mutex);
+  // Reload limits after acquiring exclusive lock so concurrent setConfig() updates take effect.
+  const size_t locked_max_cols = max_collections_per_type_.load(std::memory_order_acquire);
+  const int64_t locked_col_ttl_ms = collection_ttl_ms_.load(std::memory_order_acquire);
+
   if (shard.expiring_count > 0 && ++shard.writes_since_sweep >= kSweepInterval) {
     shard.writes_since_sweep = 0;
     sweepExpiredLocked(shard, now);
@@ -209,23 +213,23 @@ Storage::getOrCreateCollection(Type type, std::string_view collection_name, Time
       expired_collections_.fetch_add(1, std::memory_order_relaxed);
     } else {
       shard.lru_list.splice(shard.lru_list.begin(), shard.lru_list, list_it);
-      if (col_ttl_ms > 0) {
+      if (locked_col_ttl_ms > 0) {
         if (list_it->expires_at == TimePoint::max()) {
           ++shard.expiring_count;
         }
-        list_it->expires_at = computeExpiry(col_ttl_ms, now);
+        list_it->expires_at = computeExpiry(locked_col_ttl_ms, now);
       }
       return list_it->collection;
     }
   }
 
-  evictIfNeededLocked(shard, max_cols, now);
+  evictIfNeededLocked(shard, locked_max_cols, now);
 
   const size_t max_entries = max_entries_per_collection_.load(std::memory_order_acquire);
   const int64_t entry_ttl_ms = default_entry_ttl_ms_.load(std::memory_order_acquire);
   auto col = std::make_shared<Collection>(std::string(collection_name), max_entries,
                                           std::chrono::milliseconds{entry_ttl_ms});
-  const TimePoint expires_at = computeExpiry(col_ttl_ms, now);
+  const TimePoint expires_at = computeExpiry(locked_col_ttl_ms, now);
 
   shard.lru_list.emplace_front(CollectionNode{std::string(collection_name), col, expires_at});
   auto list_it = shard.lru_list.begin();

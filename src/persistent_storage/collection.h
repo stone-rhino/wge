@@ -274,7 +274,16 @@ private:
     if (ttl.count() <= 0) {
       return TimePoint::max();
     }
-    return now + ttl;
+    constexpr int64_t kMaxDurMs =
+        std::chrono::duration_cast<std::chrono::milliseconds>(TimePoint::duration::max()).count();
+    if (ttl.count() >= kMaxDurMs) {
+      return TimePoint::max();
+    }
+    const auto ttl_dur = std::chrono::duration_cast<TimePoint::duration>(ttl);
+    if (now >= TimePoint{} && ttl_dur >= TimePoint::max() - now) {
+      return TimePoint::max();
+    }
+    return now + ttl_dur;
   }
 
   void eraseKvLocked(KvMap::iterator iter) const;
