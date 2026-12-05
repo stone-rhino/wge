@@ -105,6 +105,61 @@ public:
         const_cast<Rx*>(this));
   }
 
+  /**
+   * Direct non-virtual fast path for non-macro, non-capturing @rx evaluation from Rule::evaluate.
+   */
+  inline bool matchNoCapture(Transaction& t, std::string_view left_operand) const {
+    assert(!macro_ && !capture_);
+    switch (scanner_.index()) {
+    case 0: {
+      const auto& re2 = *std::get<0>(scanner_);
+      if (re2.hasPrefilter()) {
+        if (left_operand.size() < re2.minLen()) {
+          return false;
+        }
+        const Common::ByteMask256* mask =
+            re2.needsByteMask() ? &t.getByteMask(left_operand) : nullptr;
+        if (!re2.prefilter().mightMatch(left_operand, mask)) {
+          return false;
+        }
+      }
+      return re2.match(left_operand);
+    }
+    case 1: {
+      auto& pcre = std::get<1>(scanner_);
+      if (pcre->hasPrefilter()) {
+        if (left_operand.size() < pcre->minLen()) {
+          return false;
+        }
+        const Common::ByteMask256* mask =
+            pcre->needsByteMask() ? &t.getByteMask(left_operand) : nullptr;
+        if (!pcre->prefilter().mightMatch(left_operand, mask)) {
+          return false;
+        }
+      }
+      if (!match_limit_ready_ && t.getEngine().config().pcre_match_limit_)
+        [[unlikely]] { pcre->setMatchLimit(t.getEngine().config().pcre_match_limit_); }
+      return pcre->match(left_operand);
+    }
+    case 2:
+      return std::get<2>(scanner_)->match(left_operand);
+    default:
+      UNREACHABLE();
+      return false;
+    }
+  }
+
+  /**
+   * Pre-initialize PCRE2 match_limit once during Engine::initRules() to avoid per-evaluation
+   * atomic acquire loads on the hot path.
+   */
+  void initMatchLimit(uint32_t match_limit) {
+    if (match_limit > 0 && !macro_ && scanner_.index() == 1 && std::get<1>(scanner_)) {
+      std::get<1>(scanner_)->setMatchLimit(match_limit);
+      match_limit_ready_ = true;
+    }
+  }
+
 private:
   inline void evaluateWithScanner(Transaction& t, std::string_view left_operand,
                                   const Scanner& scanner, Results& results) const {
@@ -138,9 +193,8 @@ private:
               break;
             }
           }
-          if (t.getEngine().config().pcre_match_limit_) {
-            pcre->setMatchLimit(t.getEngine().config().pcre_match_limit_);
-          }
+          if (!match_limit_ready_ && t.getEngine().config().pcre_match_limit_)
+            [[unlikely]] { pcre->setMatchLimit(t.getEngine().config().pcre_match_limit_); }
           matched = pcre->match(left_operand);
         } break;
         case 2:
@@ -183,9 +237,8 @@ private:
           break;
         }
       }
-      if (t.getEngine().config().pcre_match_limit_) {
-        pcre->setMatchLimit(t.getEngine().config().pcre_match_limit_);
-      }
+      if (!match_limit_ready_ && t.getEngine().config().pcre_match_limit_)
+        [[unlikely]] { pcre->setMatchLimit(t.getEngine().config().pcre_match_limit_); }
       pcre->match(left_operand, result);
     } break;
     case 2:
@@ -271,6 +324,7 @@ private:
 
 private:
   bool capture_{false};
+  bool match_limit_ready_{false};
   Scanner scanner_;
   static Common::LruCache<RxMacroCacheKey, std::shared_ptr<Scanner>, 1021> macro_scanner_cache_;
 };

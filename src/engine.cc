@@ -21,6 +21,7 @@
 #include "engine.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <limits>
 
 #include "action/ctl.h"
@@ -33,12 +34,18 @@
 #include "operator/detect_sqli.h"
 #include "operator/detect_xss.h"
 #include "operator/ends_with.h"
+#include "operator/eq.h"
+#include "operator/ge.h"
+#include "operator/gt.h"
+#include "operator/le.h"
+#include "operator/lt.h"
 #include "operator/pm.h"
 #include "operator/pm_from_file.h"
 #include "operator/rx.h"
 #include "operator/streq.h"
 #include "operator/within.h"
 #include "variable/collection_base.h"
+#include "variable/tx.h"
 
 std::thread::id main_thread_id;
 
@@ -211,13 +218,15 @@ void Engine::initRules() {
       rule.initPmfOperator(parser_->engineConfig().pmf_serialize_dir_);
     }
 
-    // Initialize the flags and effective transformations according to the default action rule
+    // Initialize the flags, effective transformations, and operator fast paths
     auto default_action_rule = defaultActions(phase);
+    const uint32_t pcre_match_limit = parser_->engineConfig().pcre_match_limit_;
     for (auto& rule : rules) {
       if (default_action_rule) {
         rule.initFlags(*default_action_rule);
       }
       rule.initEffectiveTransforms(default_action_rule);
+      rule.initFastPaths(pcre_match_limit);
     }
 
     // Initialize the rules ctl
@@ -559,6 +568,17 @@ bool extractSingleLiteralHeaderTarget(const Variable::VariableBase& var, std::st
   }
   return true;
 }
+bool isCaptureIndexSubName(std::string_view s) {
+  if (s.empty() || s.size() > 2) {
+    return false;
+  }
+  for (unsigned char c : s) {
+    if (c < '0' || c > '9') {
+      return false;
+    }
+  }
+  return true;
+}
 } // namespace
 
 void Engine::initPhaseGate(RulePhaseType phase) {
@@ -615,6 +635,59 @@ void Engine::initPhaseGate(RulePhaseType phase) {
       continue;
     }
 
+    auto& info = gate.rule_infos_[i];
+
+    // Fast non-virtual path for single literal TX:<index> numeric/streq checks (e.g. CRS
+    // paranoia-level skipAfter gates and anomaly score threshold checks).
+    if (rule.variables().size() == 1 && rule.operators().size() == 1 &&
+        rule.effectiveTransforms().empty() && !rule.multiMatch() && !rule.allMatch() &&
+        rule.unmatchedBranchActions().empty() && !rule.operators()[0]->macro()) {
+      const auto* tx_var = dynamic_cast<const Variable::Tx*>(rule.variables()[0].get());
+      if (tx_var && !tx_var->isCounter() && !tx_var->isNot() && tx_var->getNamespace().empty() &&
+          tx_var->subNameType() == Variable::CollectionBase::SubNameType::Literal &&
+          !tx_var->subName().empty() && !isCaptureIndexSubName(tx_var->subName())) {
+        const auto tx_idx = getTxVariableIndex("", tx_var->subName());
+        if (tx_idx.has_value() && *tx_idx <= std::numeric_limits<uint32_t>::max()) {
+          const Operator::OperatorBase* op = rule.operators()[0].get();
+          bool matched_int_op = true;
+          PhaseRuleGate::TxCmpOp cmp_op = PhaseRuleGate::TxCmpOp::Eq;
+          if (dynamic_cast<const Operator::Lt*>(op)) {
+            cmp_op = PhaseRuleGate::TxCmpOp::Lt;
+          } else if (dynamic_cast<const Operator::Le*>(op)) {
+            cmp_op = PhaseRuleGate::TxCmpOp::Le;
+          } else if (dynamic_cast<const Operator::Gt*>(op)) {
+            cmp_op = PhaseRuleGate::TxCmpOp::Gt;
+          } else if (dynamic_cast<const Operator::Ge*>(op)) {
+            cmp_op = PhaseRuleGate::TxCmpOp::Ge;
+          } else if (dynamic_cast<const Operator::Eq*>(op)) {
+            cmp_op = PhaseRuleGate::TxCmpOp::Eq;
+          } else {
+            matched_int_op = false;
+          }
+
+          if (matched_int_op && gate.tx_int_gates_.size() < std::numeric_limits<uint16_t>::max()) {
+            info.mode_ = static_cast<uint8_t>(PhaseRuleGate::RuleGateMode::TxIntFast);
+            info.mask_offset_ = static_cast<uint16_t>(gate.tx_int_gates_.size());
+            gate.tx_int_gates_.push_back(PhaseRuleGate::TxIntFastInfo{
+                static_cast<uint32_t>(*tx_idx), ::atoll(op->literalValue().c_str()), cmp_op,
+                op->isNot()});
+            any_gated = true;
+            continue;
+          }
+
+          if (dynamic_cast<const Operator::Streq*>(op) &&
+              gate.tx_str_gates_.size() < std::numeric_limits<uint16_t>::max()) {
+            info.mode_ = static_cast<uint8_t>(PhaseRuleGate::RuleGateMode::TxStrFast);
+            info.mask_offset_ = static_cast<uint16_t>(gate.tx_str_gates_.size());
+            gate.tx_str_gates_.push_back(PhaseRuleGate::TxStrFastInfo{
+                static_cast<uint32_t>(*tx_idx), op->literalValue(), op->isNot()});
+            any_gated = true;
+            continue;
+          }
+        }
+      }
+    }
+
     uint32_t target_mask = 0;
     bool all_vars_known = true;
     for (const auto& var : rule.variables()) {
@@ -629,7 +702,6 @@ void Engine::initPhaseGate(RulePhaseType phase) {
       continue;
     }
 
-    auto& info = gate.rule_infos_[i];
     info.target_mask_ = target_mask;
 
     // Detect hot single-header literal targets (e.g. REQUEST_HEADERS:User-Agent / Content-Type /
@@ -690,5 +762,16 @@ void Engine::initPhaseGate(RulePhaseType phase) {
   }
 
   gate.enabled_ = any_gated;
+}
+bool isCaptureIndexSubName(std::string_view s) {
+  if (s.empty() || s.size() > 2) {
+    return false;
+  }
+  for (unsigned char c : s) {
+    if (c < '0' || c > '9') {
+      return false;
+    }
+  }
+  return true;
 }
 } // namespace Wge

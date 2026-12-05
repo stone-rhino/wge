@@ -250,6 +250,29 @@ public:
       None = 0,
       EmptyOnly = 1,
       ByteMask = 2,
+      TxIntFast = 3,
+      TxStrFast = 4,
+    };
+
+    enum class TxCmpOp : uint8_t {
+      Eq = 0,
+      Lt = 1,
+      Le = 2,
+      Gt = 3,
+      Ge = 4,
+    };
+
+    struct TxIntFastInfo {
+      uint32_t tx_index_{0};
+      int64_t rhs_{0};
+      TxCmpOp op_{TxCmpOp::Eq};
+      bool is_not_{false};
+    };
+
+    struct TxStrFastInfo {
+      uint32_t tx_index_{0};
+      std::string rhs_;
+      bool is_not_{false};
     };
 
     struct RuleGateInfo {
@@ -273,6 +296,8 @@ public:
     std::vector<RuleGateInfo> rule_infos_;
     std::vector<Common::ByteMask256> req_masks_;
     std::vector<Common::ByteMask256> bailout_masks_;
+    std::vector<TxIntFastInfo> tx_int_gates_;
+    std::vector<TxStrFastInfo> tx_str_gates_;
     std::vector<std::string> single_req_headers_;
     std::vector<std::string> single_resp_headers_;
     std::array<int8_t, kSingleHeaderHashSize> req_hdr_hash_{};
@@ -336,6 +361,8 @@ public:
       rule_infos_.clear();
       req_masks_.clear();
       bailout_masks_.clear();
+      tx_int_gates_.clear();
+      tx_str_gates_.clear();
       single_req_headers_.clear();
       single_resp_headers_.clear();
       req_hdr_hash_.fill(-1);

@@ -35,6 +35,10 @@
 
 namespace Wge {
 
+namespace Operator {
+class Rx;
+} // namespace Operator
+
 /**
  * The rule class.
  */
@@ -115,6 +119,12 @@ public:
    * @param default_action_rule The default action rule for this phase, or nullptr.
    */
   void initEffectiveTransforms(const Rule* default_action_rule);
+
+  /**
+   * Initialize per-rule operator fast paths (non-virtual @rx dispatch and PCRE2 match limit) once
+   * during Engine::initRules().
+   */
+  void initFastPaths(uint32_t pcre_match_limit);
 
   /**
    * Evaluate the rule
@@ -418,6 +428,10 @@ private:
   // Chains the current rule with the rule that immediately follows it, creating a rule chain.
   // Chained rules allow for more complex processing logic.
   std::unique_ptr<Rule> chain_;
+
+  // Direct non-virtual fast-path pointer for single non-macro, non-capturing @rx rules.
+  const Operator::Rx* fast_rx_op_{nullptr};
+  bool fast_rx_is_not_{false};
 
   // Details (Cold Data)
 private:

@@ -140,6 +140,29 @@ void Rule::initEffectiveTransforms(const Rule* default_action_rule) {
   }
 }
 
+void Rule::initFastPaths(uint32_t pcre_match_limit) {
+  ASSERT_IS_MAIN_THREAD();
+
+  fast_rx_op_ = nullptr;
+  fast_rx_is_not_ = false;
+  for (auto& op : operators_) {
+    if (auto* rx = dynamic_cast<Operator::Rx*>(op.get())) {
+      rx->initMatchLimit(pcre_match_limit);
+    }
+  }
+  if (operators_.size() == 1) {
+    if (auto* rx = dynamic_cast<Operator::Rx*>(operators_[0].get())) {
+      if (!rx->macro() && !rx->capture()) {
+        fast_rx_op_ = rx;
+        fast_rx_is_not_ = rx->isNot();
+      }
+    }
+  }
+  if (chain_) {
+    chain_->initFastPaths(pcre_match_limit);
+  }
+}
+
 /**
  * The evaluation process is as follows:
  * 1. Evaluate the variables
@@ -245,11 +268,26 @@ bool Rule::evaluate(Transaction& t) const {
       }
 
       // Evaluate the operator
-      op_results.clear();
       ++local_op_evals;
-      evaluateOperator(t, transformed ? transformed_value.variant_ : variable_value.variant_, var,
-                       op_results);
-      assert(!op_results.empty());
+      const Common::Variant& eval_val =
+          transformed ? transformed_value.variant_ : variable_value.variant_;
+      if (fast_rx_op_ != nullptr && t.getAdditionalCond() == nullptr)
+        [[likely]] {
+          const bool raw_match = IS_STRING_VIEW_VARIANT(eval_val)
+                                     ? fast_rx_op_->matchNoCapture(
+                                           t, std::get<std::string_view>(eval_val))
+                                     : false;
+          const bool matched = raw_match ^ fast_rx_is_not_;
+          if (!matched && !has_unmatched_work)
+            [[likely]] { continue; }
+          op_results.clear();
+          op_results.emplace_back(matched);
+        }
+      else {
+        op_results.clear();
+        evaluateOperator(t, eval_val, var, op_results);
+        assert(!op_results.empty());
+      }
 
       const size_t op_result_count = op_results.size();
       if (op_result_count == 1 && !op_results[0].matched_ && !has_unmatched_work)

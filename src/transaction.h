@@ -916,7 +916,8 @@ private:
   void computeGateBucketMask(uint8_t bucket, size_t& out_max_len,
                              Common::ByteMask256& out_mask) const;
   void initSingleHeaderGate(bool is_resp, uint32_t& out_present, size_t* out_max_len,
-                            Common::ByteMask256* out_mask, RulePhaseType phase) const;
+                            Common::ByteMask256* out_mask, Common::ByteMask256* out_lower_mask,
+                            uint8_t* out_triggers, RulePhaseType phase) const;
   inline std::optional<size_t> getLocalVariableIndex(const std::string& ns,
                                                      const std::string& key) const;
   inline size_t getOrCreateLocalVariableIndex(const std::string& ns, const std::string& key);
