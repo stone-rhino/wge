@@ -641,7 +641,8 @@ void Engine::initPhaseGate(RulePhaseType phase) {
     // paranoia-level skipAfter gates and anomaly score threshold checks).
     if (rule.variables().size() == 1 && rule.operators().size() == 1 &&
         rule.effectiveTransforms().empty() && !rule.multiMatch() && !rule.allMatch() &&
-        rule.unmatchedBranchActions().empty() && !rule.operators()[0]->macro()) {
+        !rule.hasUnmatchedChain() && rule.unmatchedBranchActions().empty() &&
+        !rule.operators()[0]->macro()) {
       const auto* tx_var = dynamic_cast<const Variable::Tx*>(rule.variables()[0].get());
       if (tx_var && !tx_var->isCounter() && !tx_var->isNot() && tx_var->getNamespace().empty() &&
           tx_var->subNameType() == Variable::CollectionBase::SubNameType::Literal &&
@@ -762,16 +763,5 @@ void Engine::initPhaseGate(RulePhaseType phase) {
   }
 
   gate.enabled_ = any_gated;
-}
-bool isCaptureIndexSubName(std::string_view s) {
-  if (s.empty() || s.size() > 2) {
-    return false;
-  }
-  for (unsigned char c : s) {
-    if (c < '0' || c > '9') {
-      return false;
-    }
-  }
-  return true;
 }
 } // namespace Wge
