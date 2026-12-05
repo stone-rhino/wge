@@ -25,6 +25,7 @@
 #include <future>
 
 #include <boost/interprocess/sync/file_lock.hpp>
+#include <boost/interprocess/sync/scoped_lock.hpp>
 
 #include "../assert.h"
 #include "../log.h"
@@ -315,15 +316,13 @@ void HsDataBase::loadOrCompile(const char* serialize_dir, bool support_stream) {
     { std::ofstream ofs(flock_path, std::ios::app); }
     try {
       boost::interprocess::file_lock flock(flock_path.c_str());
-      flock.lock();
+      boost::interprocess::scoped_lock<boost::interprocess::file_lock> flock_guard(flock);
 
       // Lock the serialize mutex to prevent concurrent access in this process
       std::lock_guard<std::mutex> locker(serialize_mutex_);
 
       expressions_sha1_ = db_.expressions_.sha1();
       load_from_serialize = loadFromSerialize(serialize_dir, support_stream);
-
-      flock.unlock();
     } catch (const std::exception& e) {
       WGE_LOG_ERROR("Failed to lock serialize file: {}. error: {}", flock_path, e.what());
     }
@@ -341,14 +340,12 @@ void HsDataBase::loadOrCompile(const char* serialize_dir, bool support_stream) {
       { std::ofstream ofs(flock_path, std::ios::app); }
       try {
         boost::interprocess::file_lock flock(flock_path.c_str());
-        flock.lock();
+        boost::interprocess::scoped_lock<boost::interprocess::file_lock> flock_guard(flock);
 
         // Lock the serialize mutex to prevent concurrent access in this process
         std::lock_guard<std::mutex> locker(serialize_mutex_);
 
         serialize(serialize_dir, support_stream);
-
-        flock.unlock();
       } catch (const std::exception& e) {
         WGE_LOG_ERROR("Failed to lock serialize file: {}. error: {}", flock_path, e.what());
       }
