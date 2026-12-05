@@ -141,33 +141,30 @@ public:
   };
 
   struct TransformCacheKey {
-    std::string_view input_data_view_;
-    const char* transformation_name_;
+    const char* data_;
+    uint64_t size_and_id_;
 
-    TransformCacheKey(std::string_view input_data_view, const char* transformation_name)
-        : input_data_view_(input_data_view), transformation_name_(transformation_name) {}
+    TransformCacheKey(std::string_view input_data_view, uint8_t transform_id)
+        : data_(input_data_view.data()),
+          size_and_id_((static_cast<uint64_t>(input_data_view.size()) << 8) | transform_id) {}
 
     bool operator==(const TransformCacheKey& other) const {
-      return input_data_view_.data() == other.input_data_view_.data() &&
-             input_data_view_.size() == other.input_data_view_.size() &&
-             transformation_name_ == other.transformation_name_;
+      return data_ == other.data_ && size_and_id_ == other.size_and_id_;
     }
 
     friend size_t hash_value(const TransformCacheKey& key) {
-      uint64_t h1 = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(key.input_data_view_.data()));
-      uint64_t h2 = static_cast<uint64_t>(key.input_data_view_.size());
-      uint64_t h3 = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(key.transformation_name_));
-      uint64_t h = h1 * 0x9e3779b97f4a7c15ULL;
-      h ^= h2 + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
-      h ^= h3 * 0xbf58476d1ce4e5b9ULL;
+      uint64_t h1 = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(key.data_));
+      uint64_t h = (h1 * 0x9e3779b97f4a7c15ULL) ^ (key.size_and_id_ * 0xbf58476d1ce4e5b9ULL);
       h ^= h >> 30;
       return static_cast<size_t>(h);
     }
   };
 
-  // EMPTY_VARIANT (std::monostate) caches a negative/no-op transformation result;
-  // std::string_view caches the interned transformed value.
-  using TransformCache = boost::unordered_flat_map<TransformCacheKey, Common::Variant>;
+  // Default-constructed string_view (data() == nullptr) caches a no-op/failed transformation;
+  // non-null string_view caches the interned transformed value.
+  using TransformCache = boost::unordered_flat_map<TransformCacheKey, std::string_view>;
+  using HeaderList = absl::InlinedVector<std::pair<std::string_view, std::string_view>, 16>;
+  using CookieList = absl::InlinedVector<std::pair<std::string_view, std::string_view>, 8>;
 
   /**
    * The log callback
@@ -301,15 +298,15 @@ public:
     initCookies();
     return *cookies_;
   }
-  const std::vector<std::pair<std::string_view, std::string_view>>& getCookiesList() const {
+  const CookieList& getCookiesList() const {
     initCookiesList();
     return *cookies_list_;
   }
-  const std::vector<std::pair<std::string_view, std::string_view>>& getRequestHeadersList() const {
+  const HeaderList& getRequestHeadersList() const {
     initRequestHeadersList();
     return *request_headers_list_;
   }
-  const std::vector<std::pair<std::string_view, std::string_view>>& getResponseHeadersList() const {
+  const HeaderList& getResponseHeadersList() const {
     initResponseHeadersList();
     return *response_headers_list_;
   }
@@ -850,11 +847,9 @@ private:
   Common::Ragel::Json body_json_;
   std::string req_body_error_msg_;
   mutable std::optional<std::unordered_multimap<std::string_view, std::string_view>> cookies_;
-  mutable std::optional<std::vector<std::pair<std::string_view, std::string_view>>> cookies_list_;
-  mutable std::optional<std::vector<std::pair<std::string_view, std::string_view>>>
-      request_headers_list_;
-  mutable std::optional<std::vector<std::pair<std::string_view, std::string_view>>>
-      response_headers_list_;
+  mutable std::optional<CookieList> cookies_list_;
+  mutable std::optional<HeaderList> request_headers_list_;
+  mutable std::optional<HeaderList> response_headers_list_;
   std::vector<std::pair<size_t, size_t>> rx_match_scratch_;
 
   static constexpr size_t kByteMaskCacheSize = 32;
@@ -871,16 +866,32 @@ private:
   RulePhaseType current_phase_{1};
   const Rule* current_rule_{nullptr};
 
+  struct TransparentStringHash {
+    using is_transparent = void;
+    size_t operator()(std::string_view sv) const noexcept {
+      return std::hash<std::string_view>{}(sv);
+    }
+    size_t operator()(const std::string& s) const noexcept {
+      return std::hash<std::string_view>{}(s);
+    }
+  };
+  struct TransparentStringEqual {
+    using is_transparent = void;
+    bool operator()(std::string_view a, std::string_view b) const noexcept { return a == b; }
+  };
+
   struct TxVariables {
     std::vector<Common::Variant> variables_;
-    std::unordered_map<std::string, size_t> local_index_;
-    std::unordered_map<size_t, std::string> local_index_reverse_;
+    size_t literal_size_{0};
+    boost::unordered_flat_map<std::string, size_t, TransparentStringHash, TransparentStringEqual>
+        local_index_;
+    std::vector<std::string> local_index_reverse_;
   };
   TxVariables default_tx_variables_;
   size_t default_tx_literal_size_{0};
   std::unordered_map<std::string /*namespace*/, TxVariables> tx_variables_;
 
-  std::vector<std::string_view> captured_;
+  absl::InlinedVector<std::string_view, 8> captured_;
 
   // Stores all matched variables indexed by (rule_chain_index + 1).
   // - Index 0 for top-level rules (chain_index == -1), >=1 for chained rules.

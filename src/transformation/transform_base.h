@@ -20,6 +20,7 @@
  */
 #pragma once
 
+#include <atomic>
 #include <functional>
 #include <string>
 
@@ -75,6 +76,22 @@ public:
    */
   virtual const char* name() const = 0;
 
+  /**
+   * Initialize non-virtual cache metadata (dense ID and transformEmpty flag).
+   * Called once during Engine::init() on the main thread; also safe to call lazily.
+   */
+  void initCacheMeta() const;
+  inline uint8_t cacheId() const {
+    uint8_t id = cache_id_.load(std::memory_order_acquire);
+    if (id == 0)
+      [[unlikely]] {
+        initCacheMeta();
+        id = cache_id_.load(std::memory_order_relaxed);
+      }
+    return id;
+  }
+  inline bool cachedTransformEmpty() const { return transform_empty_cached_; }
+
 protected:
   /**
    * Evaluate the transformation.
@@ -94,6 +111,10 @@ protected:
    * Whether this transformation can produce output for an empty string input.
    */
   virtual bool transformEmpty() const { return false; }
+
+private:
+  mutable std::atomic<uint8_t> cache_id_{0};
+  mutable bool transform_empty_cached_{false};
 };
 } // namespace Transformation
 } // namespace Wge

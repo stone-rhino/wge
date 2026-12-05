@@ -20,6 +20,8 @@
  */
 #pragma once
 
+#include <cstring>
+
 #include "hex_decode.h"
 #include "src/transformation/stream_util.h"
 
@@ -104,6 +106,9 @@ static void emitNumericEntity(char** r, const std::string& entity_value) {
 
 static bool cssDecode(std::string_view input, std::string& result) {
   result.clear();
+  if (input.empty() || ::memchr(input.data(), '\\', input.size()) == nullptr) {
+    return false;
+  }
   char* r = nullptr;
 
   const char* p = input.data();

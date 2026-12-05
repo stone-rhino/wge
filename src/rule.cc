@@ -126,10 +126,12 @@ void Rule::initEffectiveTransforms(const Rule* default_action_rule) {
 
   if (!isIgnoreDefaultTransform() && default_action_rule) {
     for (const auto& transform : default_action_rule->transforms()) {
+      transform->initCacheMeta();
       effective_transforms_.emplace_back(transform.get());
     }
   }
   for (const auto& transform : transforms_) {
+    transform->initCacheMeta();
     effective_transforms_.emplace_back(transform.get());
   }
 

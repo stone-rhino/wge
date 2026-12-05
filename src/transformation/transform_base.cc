@@ -20,23 +20,43 @@
  */
 #include "transform_base.h"
 
+#include <mutex>
+#include <string_view>
+#include <unordered_map>
+
+#include "../common/empty_string.h"
 #include "../common/log.h"
 #include "../variable/variable_base.h"
 
 namespace Wge {
 namespace Transformation {
+void TransformBase::initCacheMeta() const {
+  static std::mutex id_mutex;
+  static std::unordered_map<std::string_view, uint8_t> name_to_id;
+
+  std::lock_guard<std::mutex> lock(id_mutex);
+  if (cache_id_.load(std::memory_order_relaxed) != 0) {
+    return;
+  }
+  transform_empty_cached_ = transformEmpty();
+  std::string_view n = name();
+  auto [it, inserted] = name_to_id.emplace(n, static_cast<uint8_t>(name_to_id.size() + 1));
+  assert(it->second != 0);
+  cache_id_.store(it->second, std::memory_order_release);
+}
+
 bool TransformBase::evaluate(Transaction& t, const Variable::VariableBase* variable,
                              const Common::EvaluateElement& input,
                              Common::EvaluateElement& output) const {
   assert(variable);
 
-  // Check the cache
+  const uint8_t id = cacheId();
   std::string_view input_data_view = std::get<std::string_view>(input.variant_);
-  if (input_data_view.empty() && !transformEmpty())
+  if (input_data_view.empty() && !transform_empty_cached_)
     [[unlikely]] { return false; }
 
   auto& transform_cache = t.getTransformCache();
-  Transaction::TransformCacheKey cache_key(input_data_view, name());
+  Transaction::TransformCacheKey cache_key(input_data_view, id);
   auto iter = transform_cache.find(cache_key);
   if (iter != transform_cache.end())
     [[likely]] {
@@ -53,7 +73,7 @@ bool TransformBase::evaluate(Transaction& t, const Variable::VariableBase* varia
           name());
 
       // The transformation has been evaluated before.
-      if (!IS_EMPTY_VARIANT(iter->second))
+      if (iter->second.data() != nullptr)
         [[likely]] {
           output.variant_ = iter->second;
           output.variable_sub_name_ = input.variable_sub_name_;
@@ -70,13 +90,16 @@ bool TransformBase::evaluate(Transaction& t, const Variable::VariableBase* varia
   bool ret = evaluate(input_data_view, output_buffer);
   if (ret) {
     std::string_view interned = t.internString(std::move(output_buffer));
+    if (interned.data() == nullptr) {
+      interned = EMPTY_STRING;
+    }
     transform_cache.emplace(cache_key, interned);
     output.variant_ = interned;
     output.variable_sub_name_ = input.variable_sub_name_;
     output.ptree_node_ = input.ptree_node_;
   } else {
-    // Store EMPTY_VARIANT to cache a no-op/failed transformation
-    transform_cache.emplace(cache_key, EMPTY_VARIANT);
+    // Store default-constructed string_view (data() == nullptr) to cache a no-op/failed transform
+    transform_cache.emplace(cache_key, std::string_view{});
   }
 
   return ret;

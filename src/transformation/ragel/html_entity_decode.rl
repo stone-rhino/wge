@@ -150,6 +150,9 @@ static void emitNumericEntity(char** r, const std::string& entity_value, bool is
 
 static bool htmlEntityDecode(std::string_view input, std::string& result) {
   result.clear();
+  if (input.empty() || ::memchr(input.data(), '&', input.size()) == nullptr) {
+    return false;
+  }
   char* r = nullptr;
 
   const char* p = input.data();

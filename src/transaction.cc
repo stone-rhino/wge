@@ -46,6 +46,7 @@ Transaction::Transaction(const Engine& engin, std::shared_ptr<Common::PropertySt
     [[unlikely]] { tx_variables_.reserve(ns_sizes.size() - 1); }
   for (auto& [ns, size] : ns_sizes) {
     TxVariables& tx_var_info = ns.empty() ? default_tx_variables_ : tx_variables_[ns];
+    tx_var_info.literal_size_ = size;
     if (ns.empty()) {
       default_tx_literal_size_ = size;
     }
@@ -53,7 +54,6 @@ Transaction::Transaction(const Engine& engin, std::shared_ptr<Common::PropertySt
     tx_var_info.variables_.resize(size);
   }
 
-  captured_.reserve(4);
   transform_cache_.reserve(64);
 }
 
@@ -416,9 +416,9 @@ Transaction::getVariables(const std::string& ns) const {
       if (i < literal_key_size) {
         results.emplace_back(engine_.getTxVariableIndexReverse(ns, i), &variable);
       } else {
-        auto iter = tx_vars->local_index_reverse_.find(i);
-        if (iter != tx_vars->local_index_reverse_.end()) {
-          results.emplace_back(iter->second, &variable);
+        const size_t local_pos = i - tx_vars->literal_size_;
+        if (local_pos < tx_vars->local_index_reverse_.size()) {
+          results.emplace_back(tx_vars->local_index_reverse_[local_pos], &variable);
         }
       }
     }
@@ -824,7 +824,20 @@ inline std::optional<size_t> Transaction::getLocalVariableIndex(const std::strin
   if (tx_vars->local_index_.empty())
     [[unlikely]] { return std::nullopt; }
 
-  // The key is case insensitive
+  // The key is case insensitive; avoid heap allocation for short keys.
+  constexpr size_t kStackKeySize = 64;
+  if (key.size() <= kStackKeySize) {
+    char stack_buf[kStackKeySize];
+    for (size_t i = 0; i < key.size(); ++i) {
+      stack_buf[i] =
+          static_cast<char>(Common::asciiToLower(static_cast<unsigned char>(key[i])));
+    }
+    auto iter = tx_vars->local_index_.find(std::string_view(stack_buf, key.size()));
+    if (iter == tx_vars->local_index_.end())
+      [[unlikely]] { return std::nullopt; }
+    return iter->second;
+  }
+
   std::string less_case_key;
   less_case_key.reserve(key.size());
   for (char c : key) {
@@ -840,13 +853,6 @@ inline std::optional<size_t> Transaction::getLocalVariableIndex(const std::strin
 
 inline size_t Transaction::getOrCreateLocalVariableIndex(const std::string& ns,
                                                          const std::string& key) {
-  // The key is case insensitive
-  std::string less_case_key;
-  less_case_key.reserve(key.size());
-  for (char c : key) {
-    less_case_key.push_back(static_cast<char>(Common::asciiToLower(static_cast<unsigned char>(c))));
-  }
-
   TxVariables* tx_vars = nullptr;
   if (ns.empty())
     [[likely]] { tx_vars = &default_tx_variables_; }
@@ -854,23 +860,57 @@ inline size_t Transaction::getOrCreateLocalVariableIndex(const std::string& ns,
     auto iter_ns = tx_variables_.find(ns);
     if (iter_ns == tx_variables_.end())
       [[unlikely]] {
+        std::string less_case_key;
+        less_case_key.reserve(key.size());
+        for (char c : key) {
+          less_case_key.push_back(
+              static_cast<char>(Common::asciiToLower(static_cast<unsigned char>(c))));
+        }
         auto inserted_iter = tx_variables_.emplace(ns, TxVariables{}).first;
-        inserted_iter->second.local_index_.insert({less_case_key, 0});
-        inserted_iter->second.local_index_reverse_.insert({0, less_case_key});
+        inserted_iter->second.local_index_.emplace(less_case_key, 0);
+        inserted_iter->second.local_index_reverse_.emplace_back(std::move(less_case_key));
         inserted_iter->second.variables_.emplace_back();
         return 0;
       }
     tx_vars = &iter_ns->second;
   }
 
+  constexpr size_t kStackKeySize = 64;
+  if (key.size() <= kStackKeySize) {
+    char stack_buf[kStackKeySize];
+    for (size_t i = 0; i < key.size(); ++i) {
+      stack_buf[i] =
+          static_cast<char>(Common::asciiToLower(static_cast<unsigned char>(key[i])));
+    }
+    std::string_view lower_sv(stack_buf, key.size());
+    auto iter = tx_vars->local_index_.find(lower_sv);
+    if (iter != tx_vars->local_index_.end())
+      [[likely]] { return iter->second; }
+
+    auto& variables = tx_vars->variables_;
+    const size_t new_index = variables.size();
+    std::string lower_str(lower_sv);
+    tx_vars->local_index_.emplace(lower_str, new_index);
+    tx_vars->local_index_reverse_.emplace_back(std::move(lower_str));
+    variables.emplace_back();
+    return new_index;
+  }
+
+  std::string less_case_key;
+  less_case_key.reserve(key.size());
+  for (char c : key) {
+    less_case_key.push_back(static_cast<char>(Common::asciiToLower(static_cast<unsigned char>(c))));
+  }
+
   auto iter = tx_vars->local_index_.find(less_case_key);
   if (iter == tx_vars->local_index_.end())
     [[unlikely]] {
       auto& variables = tx_vars->variables_;
-      tx_vars->local_index_.insert({less_case_key, variables.size()});
-      tx_vars->local_index_reverse_.insert({variables.size(), less_case_key});
+      const size_t new_index = variables.size();
+      tx_vars->local_index_.emplace(less_case_key, new_index);
+      tx_vars->local_index_reverse_.emplace_back(std::move(less_case_key));
       variables.emplace_back();
-      return variables.size() - 1;
+      return new_index;
     }
 
   return iter->second;

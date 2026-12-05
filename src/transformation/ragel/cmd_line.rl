@@ -23,6 +23,7 @@
 #include <string>
 #include <string_view>
 
+#include "src/common/string.h"
 #include "src/transformation/stream_util.h"
 
 // deleting all backslashes [\]
@@ -63,7 +64,7 @@
       }
       *r++ = fc;
     } else {
-      *r++ = std::tolower(fc);
+      *r++ = static_cast<char>(Wge::Common::asciiToLower(static_cast<unsigned char>(fc)));
     }
     has_space = false;
   }
@@ -114,7 +115,9 @@ static bool cmdLine(std::string_view input, std::string& result) {
   machine cmd_line_stream;
 
   action skip {}
-  action tolower { result += tolower(fc); }
+  action tolower {
+    result += static_cast<char>(Wge::Common::asciiToLower(static_cast<unsigned char>(fc)));
+  }
 
   main := |*
     [\\"'^] => skip;
