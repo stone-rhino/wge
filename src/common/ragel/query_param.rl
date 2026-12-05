@@ -1,5 +1,5 @@
 /**
- * Copyright (c) 2024-2025 Stone Rhino and contributors.
+ * Copyright (c) 2024-2026 Stone Rhino and contributors.
  *
  * MIT License (http://opensource.org/licenses/MIT)
  *
@@ -37,7 +37,7 @@
   }
 
   action end_key {
-    key_len = p - p_start_key;
+    key_len = p_start_key ? static_cast<size_t>(p - p_start_key) : 0;
   }
 
   action start_value {
@@ -45,24 +45,27 @@
   }
 
   action end_value {
-    value_len = p - p_start_value;
+    value_len = p_start_value ? static_cast<size_t>(p - p_start_value) : 0;
   }
 
   action add_key_value {
     if (key_len != 0 || value_len != 0) [[likely]] {
-      std::string_view raw_key(p_start_key, key_len), raw_value(p_start_value, value_len);
+      std::string_view raw_key =
+          key_len != 0 ? std::string_view(p_start_key, key_len) : std::string_view{};
+      std::string_view raw_value =
+          value_len != 0 ? std::string_view(p_start_value, value_len) : std::string_view{};
       std::string decoded_key_str, decoded_value_str;
       std::string_view final_key = raw_key;
       std::string_view final_value = raw_value;
-      if (urlDecode(raw_key, decoded_key_str)) {
+      if (!raw_key.empty() && urlDecode(raw_key, decoded_key_str)) {
         urldecoded_storage.emplace_front(std::move(decoded_key_str));
         final_key = urldecoded_storage.front();
       }
-      if (urlDecode(raw_value, decoded_value_str)) {
+      if (!raw_value.empty() && urlDecode(raw_value, decoded_value_str)) {
         urldecoded_storage.emplace_front(std::move(decoded_value_str));
         final_value = urldecoded_storage.front();
       }
-      auto result = query_params.insert({final_key, final_value});
+      query_params.insert({final_key, final_value});
       query_params_linked.emplace_back(final_key, final_value);
 
       p_start_key = nullptr;
@@ -89,6 +92,9 @@ parseQueryParam(std::string_view input,
                 std::forward_list<std::string>& urldecoded_storage) {
   query_params.clear();
   query_params_linked.clear();
+  if (input.empty()) {
+    return;
+  }
 
   const char* p = input.data();
   const char* pe = p + input.size();
