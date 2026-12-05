@@ -302,7 +302,11 @@ static std::string_view parseContentType(std::string_view input,
   body := |*
     "--" [^\r\n]+ => {
       std::string_view token = std::string_view(ts + 2, te - ts - 2);
-      if(token.starts_with(boundary)) {
+      const bool is_exact_boundary = (token == boundary);
+      const bool is_close_boundary =
+          (token.size() >= boundary.size() + 2 && token.starts_with(boundary) &&
+           token[boundary.size()] == '-' && token[boundary.size() + 1] == '-');
+      if (is_exact_boundary || is_close_boundary) {
         if(filename.empty()) {
           if(value_len > 0) {
             MULTI_PART_LOG(std::format("add name:{}, value:{}", name, std::string_view(p_value_start, value_len)));

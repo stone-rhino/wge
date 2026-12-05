@@ -26,6 +26,7 @@
 #include <gtest/gtest.h>
 
 #include "common/auto_canonicalize.h"
+#include "common/ragel/multi_part.h"
 #include "common/ragel/query_param.h"
 #include "common/semantic_scorer.h"
 #include "engine.h"
@@ -267,6 +268,26 @@ TEST(AccuracyRagelTest, QueryParamNullAndEdgeCases) {
   EXPECT_EQ(linked[2].second, "1");
   EXPECT_EQ(linked[3].first, "b");
   EXPECT_EQ(linked[3].second, "2");
+}
+
+TEST(AccuracyRagelTest, MultiPartNearBoundaryDoesNotSmuggleTrailingPayload) {
+  Common::Ragel::MultiPart mp;
+  const std::string body =
+      "------WgeBound\r\n"
+      "Content-Disposition: form-data; name=\"payload\"\r\n"
+      "\r\n"
+      "prefix\r\n"
+      "------WgeBoundExtra\r\n"
+      "UNION SELECT 1,2,3\r\n"
+      "------WgeBound--";
+
+  mp.init("multipart/form-data; boundary=----WgeBound", body, 10);
+  EXPECT_FALSE(mp.getError().get(MultipartStrictError::ErrorType::MultipartStrictError));
+  const auto& kv = mp.getNameValue();
+  auto it = kv.find("payload");
+  ASSERT_NE(it, kv.end());
+  EXPECT_NE(it->second.find("------WgeBoundExtra"), std::string_view::npos);
+  EXPECT_NE(it->second.find("UNION SELECT 1,2,3"), std::string_view::npos);
 }
 
 // ============================================================================
