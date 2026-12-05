@@ -60,8 +60,11 @@ public:
     }
 
     auto matched_optree = all_matched_optrees.back();
+    if (!matched_optree) {
+      return nullptr;
+    }
 
-    for (int i = 0; i < parent_count_; ++i) {
+    for (size_t i = 0; i < parent_count_; ++i) {
       matched_optree = matched_optree->parent();
       if (!matched_optree) {
         WGE_LOG_WARN("CurrentOPTree parent is nullptr!");

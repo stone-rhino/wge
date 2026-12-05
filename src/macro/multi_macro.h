@@ -41,33 +41,41 @@ public:
 public:
   void evaluate(Transaction& t, Common::EvaluateResults& result) const override {
     std::string eval = literal_value_;
+    size_t search_pos = 0;
     for (auto& macro : macros_) {
-      auto pos1 = eval.find("%{");
+      auto pos1 = eval.find("%{", search_pos);
       assert(pos1 != std::string::npos);
-      if (pos1 != eval.npos) {
+      if (pos1 != std::string::npos) {
         auto pos2 = eval.find('}', pos1);
         assert(pos2 != std::string::npos);
+        if (pos2 == std::string::npos) {
+          break;
+        }
         macro->evaluate(t, result);
+        size_t replacement_len = 0;
         if (!result.empty()) {
           if (IS_INT_VARIANT(result.front().variant_)) {
-            eval = eval.replace(pos1, pos2 - pos1 + 1,
-                                std::to_string(std::get<int64_t>(result.front().variant_)));
+            std::string rep = std::to_string(std::get<int64_t>(result.front().variant_));
+            replacement_len = rep.size();
+            eval.replace(pos1, pos2 - pos1 + 1, rep);
           } else if (IS_STRING_VIEW_VARIANT(result.front().variant_)) {
             std::string_view sv = std::get<std::string_view>(result.front().variant_);
-            eval = eval.replace(pos1, pos2 - pos1 + 1, sv.data(), sv.size());
+            replacement_len = sv.size();
+            eval.replace(pos1, pos2 - pos1 + 1, sv.data(), sv.size());
           } else
             [[unlikely]] {
               // UNREACHABLE();
               WGE_LOG_WARN(
                   "macro {} expanded: unexpected variant type {}, expected int64_t or string_view",
                   literal_value_, VISTIT_VARIANT_AS_STRING(result.front().variant_));
-              eval = eval.replace(pos1, pos2 - pos1 + 1, "");
+              eval.replace(pos1, pos2 - pos1 + 1, "");
             }
         } else {
           WGE_LOG_WARN("macro {} expanded: empty result, expected int64_t or string_view",
                        literal_value_);
-          eval = eval.replace(pos1, pos2 - pos1 + 1, "");
+          eval.replace(pos1, pos2 - pos1 + 1, "");
         }
+        search_pos = pos1 + replacement_len;
 
         // Clear the result for the next macro.
         result.clear();

@@ -22,6 +22,7 @@
 
 namespace Wge {
 namespace Variable {
+std::mutex CollectionBase::database_cache_mutex_;
 std::unordered_map<std::string, std::shared_ptr<Common::Hyperscan::HsDataBase>>
     CollectionBase::database_cache_;
 }

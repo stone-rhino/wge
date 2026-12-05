@@ -66,8 +66,11 @@ public:
     }
 
     auto matched_vptree = all_matched_vptrees.back();
+    if (!matched_vptree) {
+      return nullptr;
+    }
 
-    for (int i = 0; i < parent_count_; ++i) {
+    for (size_t i = 0; i < parent_count_; ++i) {
       matched_vptree = matched_vptree->parent();
       if (!matched_vptree) {
         WGE_LOG_WARN("MatchedVPTree parent is nullptr!");

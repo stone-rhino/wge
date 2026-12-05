@@ -140,7 +140,7 @@ protected:
           std::vector<std::string_view> values =
               t.httpExtractor().request_header_find_(std::string(sub_name.data(), sub_name.size()));
           for (auto& value : values) {
-            addResultItem(result, sub_name_, value);
+            addResultItem(result, sub_name, value);
           }
         }
       }

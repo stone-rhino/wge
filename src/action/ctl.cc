@@ -86,13 +86,18 @@ void Ctl::initRules(const Engine& engin) {
   } break;
   case CtlType::RuleRemoveByIdRange: {
     const auto& [id_start, id_end] = std::any_cast<std::pair<uint64_t, uint64_t>&>(value_);
-    for (uint64_t id = id_start; id <= id_end; ++id) {
-      const Rule* rule = engin.findRuleById(id);
-      if (rule) {
-        const int phase = rule->phase();
-        assert(phase >= 1 && phase <= PHASE_TOTAL);
-        if (phase >= 1 && phase <= PHASE_TOTAL) {
-          rules_[phase - 1].emplace(rule);
+    if (id_start <= id_end) {
+      for (uint64_t id = id_start;; ++id) {
+        const Rule* rule = engin.findRuleById(id);
+        if (rule) {
+          const int phase = rule->phase();
+          assert(phase >= 1 && phase <= PHASE_TOTAL);
+          if (phase >= 1 && phase <= PHASE_TOTAL) {
+            rules_[phase - 1].emplace(rule);
+          }
+        }
+        if (id == id_end) {
+          break;
         }
       }
     }
@@ -161,28 +166,20 @@ void Ctl::evaluate_rule_engine(Transaction& t) const {
 
 void Ctl::evaluate_rule_remove_by_id(Transaction& t) const { t.removeRule(rules_); }
 
-void Ctl::evaluate_rule_remove_by_id_range(Transaction& t) const {
-  const std::pair<uint64_t, uint64_t>& id_range =
-      std::any_cast<std::pair<uint64_t, uint64_t>>(value_);
-  t.removeRule(rules_);
-}
+void Ctl::evaluate_rule_remove_by_id_range(Transaction& t) const { t.removeRule(rules_); }
 
-void Ctl::evaluate_rule_remove_by_tag(Transaction& t) const {
-  const std::string& tag = std::any_cast<std::string>(value_);
-  t.removeRule(rules_);
-}
+void Ctl::evaluate_rule_remove_by_tag(Transaction& t) const { t.removeRule(rules_); }
 
 void Ctl::evaluate_rule_remove_target_by_id(Transaction& t) const {
-  const auto& id_and_variables =
-      std::any_cast<std::pair<uint64_t, std::vector<std::shared_ptr<Variable::VariableBase>>>>(
-          value_);
+  const auto& id_and_variables = std::any_cast<
+      const std::pair<uint64_t, std::vector<std::shared_ptr<Variable::VariableBase>>>&>(value_);
   t.removeRuleTarget(rules_, id_and_variables.second);
 }
 
 void Ctl::evaluate_rule_remove_target_by_tag(Transaction& t) const {
-  const auto& tag_and_variables =
-      std::any_cast<std::pair<std::string, std::vector<std::shared_ptr<Variable::VariableBase>>>>(
-          value_);
+  const auto& tag_and_variables = std::any_cast<
+      const std::pair<std::string, std::vector<std::shared_ptr<Variable::VariableBase>>>&>(
+      value_);
   t.removeRuleTarget(rules_, tag_and_variables.second);
 }
 

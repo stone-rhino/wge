@@ -20,6 +20,7 @@
  */
 #pragma once
 
+#include <mutex>
 #include <string_view>
 #include <unordered_set>
 #include <variant>
@@ -88,11 +89,16 @@ public:
    * @param variable_sub_name the sub name of the variable.
    */
   void addExceptVariable(std::string_view variable_sub_name) {
+    if (variable_sub_name.empty()) {
+      return;
+    }
     has_static_excepts_ = true;
-    if (variable_sub_name.front() == '/' && variable_sub_name.back() == '/') {
+    if (variable_sub_name.size() >= 3 && variable_sub_name.front() == '/' &&
+        variable_sub_name.back() == '/') {
       regex_except_scanners_.emplace_back(createScanner(
           std::string_view(variable_sub_name.data() + 1, variable_sub_name.size() - 2), false));
-    } else if (variable_sub_name.front() == '@' && variable_sub_name.back() == '@') {
+    } else if (variable_sub_name.size() >= 3 && variable_sub_name.front() == '@' &&
+               variable_sub_name.back() == '@') {
       regex_except_scanners_.emplace_back(createScanner(
           std::string_view(variable_sub_name.data() + 1, variable_sub_name.size() - 2), true));
     } else {
@@ -209,23 +215,30 @@ private:
       std::string file_path = Common::File::makeFilePath(curr_rule_file_path_, temp_file_path);
 
       // Load the hyperscan database and create a scanner.
-      // We cache the hyperscan database to avoid loading(complie) the same database multiple
+      // We cache the hyperscan database to avoid loading(compile) the same database multiple
       // times.
-      auto iter = database_cache_.find(file_path);
-      if (iter == database_cache_.end()) {
+      std::shared_ptr<Common::Hyperscan::HsDataBase> hs_db;
+      {
+        std::lock_guard<std::mutex> lock(database_cache_mutex_);
+        auto iter = database_cache_.find(file_path);
+        if (iter != database_cache_.end()) {
+          hs_db = iter->second;
+        }
+      }
+      if (!hs_db) {
         std::ifstream ifs(file_path);
         if (!ifs.is_open()) {
           WGE_LOG_ERROR("Failed to open hyperscan database file: {}", file_path);
           return scanner;
         }
 
-        auto hs_db =
+        auto compiled =
             std::make_shared<Common::Hyperscan::HsDataBase>(ifs, false, true, false, false, false);
-        scanner = std::make_unique<Common::Hyperscan::Scanner>(hs_db);
-        database_cache_.emplace(file_path, hs_db);
-      } else {
-        scanner = std::make_unique<Common::Hyperscan::Scanner>(iter->second);
+        std::lock_guard<std::mutex> lock(database_cache_mutex_);
+        auto [iter, inserted] = database_cache_.emplace(file_path, std::move(compiled));
+        hs_db = iter->second;
       }
+      scanner = std::make_unique<Common::Hyperscan::Scanner>(hs_db);
       return scanner;
     }
 
@@ -251,6 +264,7 @@ private:
   std::unique_ptr<Macro::VariableMacro> sub_name_macro_;
 
   // Cache the hyperscan database
+  static std::mutex database_cache_mutex_;
   static std::unordered_map<std::string, std::shared_ptr<Common::Hyperscan::HsDataBase>>
       database_cache_;
 };

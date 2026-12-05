@@ -20,66 +20,84 @@
  */
 #include "set_var.h"
 
+#include <limits>
+
 #include "../common/assert.h"
 #include "../common/log.h"
 
 namespace Wge {
 namespace Action {
+namespace {
+bool extractMacroKey(const Macro::MacroBase& key_macro, Transaction& t, std::string& out_key) {
+  Common::EvaluateResults result;
+  key_macro.evaluate(t, result);
+  if (result.empty()) {
+    return false;
+  }
+  if (IS_STRING_VIEW_VARIANT(result.front().variant_)) {
+    std::string_view sv = std::get<std::string_view>(result.front().variant_);
+    out_key.assign(sv.data(), sv.size());
+    return true;
+  }
+  if (IS_INT_VARIANT(result.front().variant_)) {
+    out_key = std::to_string(std::get<int64_t>(result.front().variant_));
+    return true;
+  }
+  return false;
+}
+
+int64_t safeNegate(int64_t v) {
+  if (v == std::numeric_limits<int64_t>::min()) {
+    return std::numeric_limits<int64_t>::max();
+  }
+  return -v;
+}
+} // namespace
+
 SetVar::SetVar(ActionBase::Branch branch, const std::string& ns, std::string&& key, size_t index,
                Common::Variant&& value, EvaluateType type)
     : ActionBase(branch), namespace_(ns), key_(std::move(key)), index_(index),
       value_(std::move(value)), type_(type) {
   // Holds the string value of the variant
   if (IS_STRING_VIEW_VARIANT(value_)) {
-    const_cast<std::string&>(value_buffer_) = std::get<std::string_view>(value_);
-    const_cast<Common::Variant&>(value_) = value_buffer_;
+    value_buffer_ = std::get<std::string_view>(value_);
+    value_ = std::string_view(value_buffer_);
   }
 }
 
 SetVar::SetVar(ActionBase::Branch branch, const std::string& ns, std::string&& key, size_t index,
                std::unique_ptr<Macro::MacroBase>&& value, EvaluateType type)
     : ActionBase(branch), namespace_(ns), key_(std::move(key)), index_(index),
-      value_macro_(std::move(value)), type_(type) {
-  // Holds the string value of the variant
-  if (IS_STRING_VIEW_VARIANT(value_)) {
-    const_cast<std::string&>(value_buffer_) = std::get<std::string_view>(value_);
-    const_cast<Common::Variant&>(value_) = value_buffer_;
-  }
-}
+      type_(type), value_macro_(std::move(value)) {}
 
 SetVar::SetVar(ActionBase::Branch branch, const std::string& ns,
                std::unique_ptr<Macro::MacroBase>&& key, Common::Variant&& value, EvaluateType type)
-    : ActionBase(branch), namespace_(ns), key_macro_(std::move(key)), value_(std::move(value)),
-      type_(type) {
+    : ActionBase(branch), namespace_(ns), value_(std::move(value)), type_(type),
+      key_macro_(std::move(key)) {
   // Holds the string value of the variant
   if (IS_STRING_VIEW_VARIANT(value_)) {
-    const_cast<std::string&>(value_buffer_) = std::get<std::string_view>(value_);
-    const_cast<Common::Variant&>(value_) = value_buffer_;
+    value_buffer_ = std::get<std::string_view>(value_);
+    value_ = std::string_view(value_buffer_);
   }
 }
 
 SetVar::SetVar(ActionBase::Branch branch, const std::string& ns,
                std::unique_ptr<Macro::MacroBase>&& key, std::unique_ptr<Macro::MacroBase>&& value,
                EvaluateType type)
-    : ActionBase(branch), namespace_(ns), key_macro_(std::move(key)),
-      value_macro_(std::move(value)), type_(type) {
-  // Holds the string value of the variant
-  if (IS_STRING_VIEW_VARIANT(value_)) {
-    const_cast<std::string&>(value_buffer_) = std::get<std::string_view>(value_);
-    const_cast<Common::Variant&>(value_) = value_buffer_;
-  }
-}
+    : ActionBase(branch), namespace_(ns), type_(type), key_macro_(std::move(key)),
+      value_macro_(std::move(value)) {}
 
 void SetVar::evaluate(Transaction& t) const {
   switch (type_) {
   case EvaluateType::Create: {
     if (key_macro_)
       [[unlikely]] {
-        Common::EvaluateResults result;
-        key_macro_->evaluate(t, result);
-        std::string_view key = std::get<std::string_view>(result.front().variant_);
+        std::string key;
+        if (!extractMacroKey(*key_macro_, t, key)) {
+          return;
+        }
         WGE_LOG_TRACE("setvar(Create): tx.{}=1", key);
-        t.setVariable(namespace_, {key.data(), key.size()}, 1);
+        t.setVariable(namespace_, std::move(key), 1);
       }
     else {
       WGE_LOG_TRACE("setvar(Create): tx.{}[{}]=1", key_, index_);
@@ -90,20 +108,24 @@ void SetVar::evaluate(Transaction& t) const {
     [[likely]] case EvaluateType::CreateAndInit : {
       if (key_macro_)
         [[unlikely]] {
-          Common::EvaluateResults result;
-          key_macro_->evaluate(t, result);
-          std::string_view key = std::get<std::string_view>(result.front().variant_);
+          std::string key;
+          if (!extractMacroKey(*key_macro_, t, key)) {
+            return;
+          }
           if (value_macro_)
             [[unlikely]] {
               Common::EvaluateResults result;
               value_macro_->evaluate(t, result);
+              if (result.empty()) {
+                return;
+              }
               WGE_LOG_TRACE("setvar(CreateAndInit): tx.{}={}", key,
                             VISTIT_VARIANT_AS_STRING(result.front().variant_));
-              t.setVariable(namespace_, {key.data(), key.size()}, result.front().variant_);
+              t.setVariable(namespace_, std::move(key), result.front().variant_);
             }
           else {
             WGE_LOG_TRACE("setvar(CreateAndInit): tx.{}={}", key, VISTIT_VARIANT_AS_STRING(value_));
-            t.setVariable(namespace_, {key.data(), key.size()}, Common::Variant(value_));
+            t.setVariable(namespace_, std::move(key), Common::Variant(value_));
           }
         }
       else {
@@ -111,6 +133,9 @@ void SetVar::evaluate(Transaction& t) const {
           [[unlikely]] {
             Common::EvaluateResults result;
             value_macro_->evaluate(t, result);
+            if (result.empty()) {
+              return;
+            }
             WGE_LOG_TRACE("setvar(CreateAndInit): tx.{}[{}]={}", key_, index_,
                           VISTIT_VARIANT_AS_STRING(result.front().variant_));
             t.setVariable(namespace_, index_, result.front().variant_);
@@ -126,11 +151,12 @@ void SetVar::evaluate(Transaction& t) const {
   case EvaluateType::Remove: {
     if (key_macro_)
       [[unlikely]] {
-        Common::EvaluateResults result;
-        key_macro_->evaluate(t, result);
-        std::string_view key = std::get<std::string_view>(result.front().variant_);
+        std::string key;
+        if (!extractMacroKey(*key_macro_, t, key)) {
+          return;
+        }
         WGE_LOG_TRACE("setvar(Remove): tx.{}", key);
-        t.removeVariable(namespace_, {key.data(), key.size()});
+        t.removeVariable(namespace_, std::move(key));
       }
     else {
       WGE_LOG_TRACE("setvar(Remove): tx.{}[{}]", key_, index_);
@@ -141,16 +167,17 @@ void SetVar::evaluate(Transaction& t) const {
   case EvaluateType::Increase: {
     if (key_macro_)
       [[unlikely]] {
-        Common::EvaluateResults result;
-        key_macro_->evaluate(t, result);
-        std::string_view key = std::get<std::string_view>(result.front().variant_);
+        std::string key;
+        if (!extractMacroKey(*key_macro_, t, key)) {
+          return;
+        }
         if (value_macro_) {
           Common::EvaluateResults result;
           value_macro_->evaluate(t, result);
-          if (IS_INT_VARIANT(result.front().variant_)) {
+          if (!result.empty() && IS_INT_VARIANT(result.front().variant_)) {
             int64_t value = std::get<int64_t>(result.front().variant_);
             WGE_LOG_TRACE("setvar(Increase): tx.{}=+{}", key, value);
-            t.increaseVariable(namespace_, {key.data(), key.size()}, value);
+            t.increaseVariable(namespace_, std::move(key), value);
           } else {
             WGE_LOG_WARN("setvar(Increase): tx.{}=+{}: value is not an integer, ignored.", key,
                          value_macro_->literalValue());
@@ -158,7 +185,7 @@ void SetVar::evaluate(Transaction& t) const {
         } else {
           if (IS_INT_VARIANT(value_)) {
             WGE_LOG_TRACE("setvar(Increase): tx.{}=+{}", key, std::get<int64_t>(value_));
-            t.increaseVariable(namespace_, {key.data(), key.size()}, std::get<int64_t>(value_));
+            t.increaseVariable(namespace_, std::move(key), std::get<int64_t>(value_));
           } else {
             WGE_LOG_WARN("setvar(Increase): tx.{}=+{}: value is not an integer, ignored.", key,
                          VISTIT_VARIANT_AS_STRING(value_));
@@ -169,7 +196,7 @@ void SetVar::evaluate(Transaction& t) const {
       if (value_macro_) {
         Common::EvaluateResults result;
         value_macro_->evaluate(t, result);
-        if (IS_INT_VARIANT(result.front().variant_)) {
+        if (!result.empty() && IS_INT_VARIANT(result.front().variant_)) {
           int64_t value = std::get<int64_t>(result.front().variant_);
           WGE_LOG_TRACE("setvar(Increase): tx.{}[{}]=+{}", key_, index_, value);
           t.increaseVariable(namespace_, index_, value);
@@ -192,16 +219,17 @@ void SetVar::evaluate(Transaction& t) const {
   case EvaluateType::Decrease: {
     if (key_macro_)
       [[unlikely]] {
-        Common::EvaluateResults result;
-        key_macro_->evaluate(t, result);
-        std::string_view key = std::get<std::string_view>(result.front().variant_);
+        std::string key;
+        if (!extractMacroKey(*key_macro_, t, key)) {
+          return;
+        }
         if (value_macro_) {
           Common::EvaluateResults result;
           value_macro_->evaluate(t, result);
-          if (IS_INT_VARIANT(result.front().variant_)) {
+          if (!result.empty() && IS_INT_VARIANT(result.front().variant_)) {
             int64_t value = std::get<int64_t>(result.front().variant_);
             WGE_LOG_TRACE("setvar(Decrease): tx.{}=-{}", key, value);
-            t.increaseVariable(namespace_, {key.data(), key.size()}, -value);
+            t.increaseVariable(namespace_, std::move(key), safeNegate(value));
           } else {
             WGE_LOG_WARN("setvar(Decrease): tx.{}=-{}: value is not an integer, ignored.", key,
                          value_macro_->literalValue());
@@ -209,7 +237,7 @@ void SetVar::evaluate(Transaction& t) const {
         } else {
           if (IS_INT_VARIANT(value_)) {
             WGE_LOG_TRACE("setvar(Decrease): tx.{}=-{}", key, std::get<int64_t>(value_));
-            t.increaseVariable(namespace_, {key.data(), key.size()}, -std::get<int64_t>(value_));
+            t.increaseVariable(namespace_, std::move(key), safeNegate(std::get<int64_t>(value_)));
           } else {
             WGE_LOG_WARN("setvar(Decrease): tx.{}=-{}: value is not an integer, ignored.", key,
                          VISTIT_VARIANT_AS_STRING(value_));
@@ -220,10 +248,10 @@ void SetVar::evaluate(Transaction& t) const {
       if (value_macro_) {
         Common::EvaluateResults result;
         value_macro_->evaluate(t, result);
-        if (IS_INT_VARIANT(result.front().variant_)) {
+        if (!result.empty() && IS_INT_VARIANT(result.front().variant_)) {
           int64_t value = std::get<int64_t>(result.front().variant_);
           WGE_LOG_TRACE("setvar(Decrease): tx.{}[{}]-={}", key_, index_, value);
-          t.increaseVariable(namespace_, index_, -value);
+          t.increaseVariable(namespace_, index_, safeNegate(value));
         } else {
           WGE_LOG_WARN("setvar(Decrease): tx.{}[{}]=-{}: value is not an integer, ignored.", key_,
                        index_, value_macro_->literalValue());
@@ -231,7 +259,7 @@ void SetVar::evaluate(Transaction& t) const {
       } else {
         if (IS_INT_VARIANT(value_)) {
           WGE_LOG_TRACE("setvar(Decrease): tx.{}[{}]-={}", key_, index_, std::get<int64_t>(value_));
-          t.increaseVariable(namespace_, index_, -std::get<int64_t>(value_));
+          t.increaseVariable(namespace_, index_, safeNegate(std::get<int64_t>(value_)));
         } else {
           WGE_LOG_WARN("setvar(Decrease): tx.{}[{}]=-{}: value is not an integer, ignored.", key_,
                        index_, VISTIT_VARIANT_AS_STRING(value_));

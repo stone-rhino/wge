@@ -20,6 +20,9 @@
  */
 #pragma once
 
+#include <algorithm>
+#include <cctype>
+#include <charconv>
 #include <optional>
 
 #include "collection_base.h"
@@ -34,9 +37,7 @@ public:
      bool is_counter, std::string_view curr_rule_file_path)
       : CollectionBase(std::move(sub_name), is_not, is_counter, curr_rule_file_path),
         namespace_(ns), index_(index) {
-    if (!sub_name_.empty() && std::all_of(sub_name_.begin(), sub_name_.end(), ::isdigit)) {
-      capture_index_ = ::atoi(sub_name_.c_str());
-    }
+    capture_index_ = parseCaptureIndex(sub_name_);
   }
 
   Tx(const std::string& ns, std::unique_ptr<Macro::VariableMacro>&& sub_name_macro,
@@ -88,12 +89,7 @@ protected:
         assert(IS_STRING_VIEW_VARIANT(r.variant_));
         if (IS_STRING_VIEW_VARIANT(r.variant_)) {
           std::string_view sub_name = std::get<std::string_view>(r.variant_);
-          std::optional<size_t> capture_index;
-          if (!sub_name.empty() && std::all_of(sub_name.begin(), sub_name.end(), ::isdigit)) {
-            size_t index;
-            std::from_chars(sub_name.data(), sub_name.data() + sub_name.size(), index);
-            capture_index = index;
-          }
+          std::optional<size_t> capture_index = parseCaptureIndex(sub_name);
           if (capture_index.has_value())
             [[unlikely]] { count += t.getCapture(capture_index.value()).empty() ? 0 : 1; }
           else {
@@ -163,12 +159,7 @@ protected:
         assert(IS_STRING_VIEW_VARIANT(r.variant_));
         if (IS_STRING_VIEW_VARIANT(r.variant_)) {
           std::string_view sub_name = std::get<std::string_view>(r.variant_);
-          std::optional<size_t> capture_index;
-          if (!sub_name.empty() && std::all_of(sub_name.begin(), sub_name.end(), ::isdigit)) {
-            size_t index;
-            std::from_chars(sub_name.data(), sub_name.data() + sub_name.size(), index);
-            capture_index = index;
-          }
+          std::optional<size_t> capture_index = parseCaptureIndex(sub_name);
           if (capture_index.has_value())
             [[unlikely]] { result.emplace_back(t.getCapture(capture_index.value())); }
           else {
@@ -188,6 +179,19 @@ public:
   const std::string& getNamespace() const { return namespace_; }
 
 private:
+  static std::optional<size_t> parseCaptureIndex(std::string_view sv) {
+    if (sv.empty() || !std::all_of(sv.begin(), sv.end(),
+                                   [](unsigned char c) { return std::isdigit(c); })) {
+      return std::nullopt;
+    }
+    size_t index = 0;
+    auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), index);
+    if (ec == std::errc{} && ptr == sv.data() + sv.size()) {
+      return index;
+    }
+    return std::nullopt;
+  }
+
   std::string namespace_;
   std::optional<size_t> index_;
   std::optional<size_t> capture_index_;
