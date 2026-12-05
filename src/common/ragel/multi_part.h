@@ -1,5 +1,5 @@
 /**
- * Copyright (c) 2024-2025 Stone Rhino and contributors.
+ * Copyright (c) 2024-2026 Stone Rhino and contributors.
  *
  * MIT License (http://opensource.org/licenses/MIT)
  *
@@ -20,6 +20,7 @@
  */
 #pragma once
 
+#include <cstddef>
 #include <string_view>
 #include <unordered_map>
 #include <vector>
@@ -35,7 +36,22 @@ namespace Ragel {
 class MultiPart {
 public:
   void init(std::string_view content_type, std::string_view multi_part,
-            uint32_t max_file_count = 0);
+            uint32_t max_file_count = 0, size_t max_parts = 0);
+
+  void setMaxParts(size_t max_parts) noexcept { max_parts_ = max_parts; }
+  [[nodiscard]] size_t maxParts() const noexcept { return max_parts_; }
+  [[nodiscard]] bool isPartLimitExceeded() const noexcept { return part_limit_exceeded_; }
+
+  void clear() {
+    name_value_map_.clear();
+    name_value_linked_.clear();
+    name_filename_map_.clear();
+    name_filename_linked_.clear();
+    headers_map_.clear();
+    headers_linked_.clear();
+    multipart_strict_error_.reset();
+    part_limit_exceeded_ = false;
+  }
 
 public:
   const std::unordered_multimap<std::string_view, std::string_view>& getNameValue() const {
@@ -72,6 +88,8 @@ private:
   std::unordered_multimap<std::string_view, std::string_view> headers_map_;
   std::vector<std::pair<std::string_view, std::string_view>> headers_linked_;
   MultipartStrictError multipart_strict_error_;
+  size_t max_parts_{0};
+  bool part_limit_exceeded_{false};
 };
 } // namespace Ragel
 } // namespace Common

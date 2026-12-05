@@ -26,6 +26,7 @@
 
 #include "../common/empty_string.h"
 #include "../common/log.h"
+#include "../engine.h"
 #include "../variable/variable_base.h"
 
 namespace Wge {
@@ -90,6 +91,9 @@ bool TransformBase::evaluate(Transaction& t, const Variable::VariableBase* varia
   std::string output_buffer;
   bool ret = evaluate(input_data_view, output_buffer);
   if (ret) {
+    const uint64_t max_bytes = t.getEngine().config().max_transform_output_bytes_;
+    if (max_bytes > 0 && output_buffer.size() > max_bytes)
+      [[unlikely]] { output_buffer.resize(static_cast<size_t>(max_bytes)); }
     std::string_view interned = t.internString(std::move(output_buffer));
     if (interned.data() == nullptr) {
       interned = EMPTY_STRING;

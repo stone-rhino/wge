@@ -1,5 +1,5 @@
 /**
- * Copyright (c) 2024-2025 Stone Rhino and contributors.
+ * Copyright (c) 2024-2026 Stone Rhino and contributors.
  *
  * MIT License (http://opensource.org/licenses/MIT)
  *
@@ -26,10 +26,13 @@ namespace Wge {
 namespace Common {
 namespace Ragel {
 void QueryParam::init(std::string_view query_param_str,
-                      std::forward_list<std::string>& urldecoded_buffer) {
+                      std::forward_list<std::string>& urldecoded_buffer, size_t max_params) {
+  param_limit_exceeded_ = false;
+  const size_t effective_max_params = (max_params > 0) ? max_params : max_params_;
   query_param_map_.reserve(5);
   query_param_linked_.reserve(5);
-  ::parseQueryParam(query_param_str, query_param_map_, query_param_linked_, urldecoded_buffer);
+  ::parseQueryParam(query_param_str, query_param_map_, query_param_linked_, urldecoded_buffer,
+                    effective_max_params, &param_limit_exceeded_);
 }
 
 } // namespace Ragel

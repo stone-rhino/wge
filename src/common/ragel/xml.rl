@@ -85,6 +85,14 @@
         }
       };
       NAME => {
+        if (max_depth > 0 && tags_name_index.size() >= max_depth) {
+          XML_LOG("error: max xml depth exceeded");
+          if (depth_limit_exceeded) {
+            *depth_limit_exceeded = true;
+          }
+          error = true;
+          fbreak;
+        }
         tags_name_index.push(tags.size());
         tags.emplace_back(std::string_view(ts, te),"");
         XML_LOG(std::format("tag_name: {}, current tags count: {}",std::string_view(ts, te), tags_name_index.size()));
@@ -272,7 +280,12 @@
                          std::vector<std::pair<std::string_view, std::string_view>>& attributes,
                          std::vector<std::pair<std::string_view, std::string_view>>& tags,
                          std::string& tag_values_str,
-                         std::forward_list<std::string>& html_decode_buffer) {
+                         std::forward_list<std::string>& html_decode_buffer,
+                         size_t max_depth = 0, bool* depth_limit_exceeded = nullptr) {
+
+      if (depth_limit_exceeded) {
+        *depth_limit_exceeded = false;
+      }
 
       const char* p = input.data();
       const char* pe = p + input.size();

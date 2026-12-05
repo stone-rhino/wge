@@ -309,14 +309,40 @@ static std::string_view parseContentType(std::string_view input,
       if (is_exact_boundary || is_close_boundary) {
         if(filename.empty()) {
           if(value_len > 0) {
+            if (max_parts > 0 && part_count >= max_parts) {
+              MULTI_PART_LOG("part limit exceeded");
+              part_limit_hit = true;
+              if (part_limit_exceeded) {
+                *part_limit_exceeded = true;
+              }
+              name = {};
+              filename = {};
+              p_value_start = nullptr;
+              value_len = 0;
+              fbreak;
+            }
             MULTI_PART_LOG(std::format("add name:{}, value:{}", name, std::string_view(p_value_start, value_len)));
             auto result = name_value_map.insert({name, std::string_view(p_value_start, value_len)});
             name_value_linked.emplace_back(name, std::string_view(p_value_start, value_len));
+            ++part_count;
           }
         }else{
+          if (max_parts > 0 && part_count >= max_parts) {
+            MULTI_PART_LOG("part limit exceeded");
+            part_limit_hit = true;
+            if (part_limit_exceeded) {
+              *part_limit_exceeded = true;
+            }
+            name = {};
+            filename = {};
+            p_value_start = nullptr;
+            value_len = 0;
+            fbreak;
+          }
           MULTI_PART_LOG(std::format("add name:{}, filename:{}", name, filename));
           auto result = name_filename_map.insert({name, filename});
           name_filename_linked.emplace_back(name, filename);
+          ++part_count;
         }
 
         name = {};
@@ -325,6 +351,14 @@ static std::string_view parseContentType(std::string_view input,
         value_len = 0;
 
         if(token.size() == boundary.size()){
+          if (max_parts > 0 && part_count >= max_parts) {
+            MULTI_PART_LOG("part limit exceeded before next part");
+            part_limit_hit = true;
+            if (part_limit_exceeded) {
+              *part_limit_exceeded = true;
+            }
+            fbreak;
+          }
           MULTI_PART_LOG("body fret");
           p = ts;
           fhold;
@@ -380,13 +414,19 @@ static std::string_view parseContentType(std::string_view input,
                    std::vector<std::pair<std::string_view, std::string_view>>& name_filename_linked,
                    std::unordered_multimap<std::string_view, std::string_view>& headers_map,
                    std::vector<std::pair<std::string_view, std::string_view>>& headers_linked,
-                   Wge::MultipartStrictError& error_code, uint32_t max_file_count) {
+                   Wge::MultipartStrictError& error_code, uint32_t max_file_count,
+                   size_t max_parts = 0, bool* part_limit_exceeded = nullptr) {
       using namespace Wge;
 
       name_value_map.clear();
       name_value_linked.clear();
       name_filename_map.clear();
       name_filename_linked.clear();
+      headers_map.clear();
+      headers_linked.clear();
+      if (part_limit_exceeded) {
+        *part_limit_exceeded = false;
+      }
 
       const char* p = input.data();
       const char* pe = p + input.size();
@@ -404,6 +444,8 @@ static std::string_view parseContentType(std::string_view input,
       const char* p_value_start = nullptr;
       size_t value_len = 0;
       uint32_t file_count = 0;
+      size_t part_count = 0;
+      bool part_limit_hit = false;
       bool parse_complete = false;
       std::string_view header_name;
 
@@ -413,22 +455,41 @@ static std::string_view parseContentType(std::string_view input,
       // clang-format on
 
       // If there is no end boundary, process the last part
-      if (filename.empty()) {
-        if (p_value_start && value_len > 0) {
-          MULTI_PART_LOG("no end boundary, process last part");
-          MULTI_PART_LOG(std::format("add name:{}, value:{}", name,
-                                     std::string_view(p_value_start, value_len)));
-          auto result = name_value_map.insert({name, std::string_view(p_value_start, value_len)});
-          name_value_linked.emplace_back(name, std::string_view(p_value_start, value_len));
+      if (!part_limit_hit) {
+        if (filename.empty()) {
+          if (p_value_start && value_len > 0) {
+            if (max_parts > 0 && part_count >= max_parts) {
+              part_limit_hit = true;
+              if (part_limit_exceeded) {
+                *part_limit_exceeded = true;
+              }
+            } else {
+              MULTI_PART_LOG("no end boundary, process last part");
+              MULTI_PART_LOG(std::format("add name:{}, value:{}", name,
+                                         std::string_view(p_value_start, value_len)));
+              auto result =
+                  name_value_map.insert({name, std::string_view(p_value_start, value_len)});
+              name_value_linked.emplace_back(name, std::string_view(p_value_start, value_len));
+              ++part_count;
+            }
+          }
+        } else {
+          if (max_parts > 0 && part_count >= max_parts) {
+            part_limit_hit = true;
+            if (part_limit_exceeded) {
+              *part_limit_exceeded = true;
+            }
+          } else {
+            MULTI_PART_LOG("no end boundary, process last part");
+            MULTI_PART_LOG(std::format("add name:{}, filename:{}", name, filename));
+            auto result = name_filename_map.insert({name, filename});
+            name_filename_linked.emplace_back(name, filename);
+            ++part_count;
+          }
         }
-      } else {
-        MULTI_PART_LOG("no end boundary, process last part");
-        MULTI_PART_LOG(std::format("add name:{}, filename:{}", name, filename));
-        auto result = name_filename_map.insert({name, filename});
-        name_filename_linked.emplace_back(name, filename);
       }
 
-      if (!parse_complete &&
+      if (!parse_complete && !part_limit_hit &&
           !error_code.get(MultipartStrictError::ErrorType::MultipartStrictError)) {
         MULTI_PART_LOG("error_invalid_part: parse not complete");
         error_code.set(MultipartStrictError::ErrorType::InvalidPart);

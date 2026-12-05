@@ -50,6 +50,12 @@
 
   action add_key_value {
     if (key_len != 0 || value_len != 0) [[likely]] {
+      if (max_params > 0 && query_params_linked.size() >= max_params) {
+        if (param_limit_exceeded) {
+          *param_limit_exceeded = true;
+        }
+        return;
+      }
       std::string_view raw_key =
           key_len != 0 ? std::string_view(p_start_key, key_len) : std::string_view{};
       std::string_view raw_value =
@@ -89,9 +95,13 @@ static void
 parseQueryParam(std::string_view input,
                 std::unordered_multimap<std::string_view, std::string_view>& query_params,
                 std::vector<std::pair<std::string_view, std::string_view>>& query_params_linked,
-                std::forward_list<std::string>& urldecoded_storage) {
+                std::forward_list<std::string>& urldecoded_storage, size_t max_params = 0,
+                bool* param_limit_exceeded = nullptr) {
   query_params.clear();
   query_params_linked.clear();
+  if (param_limit_exceeded) {
+    *param_limit_exceeded = false;
+  }
   if (input.empty()) {
     return;
   }
